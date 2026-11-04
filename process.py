@@ -113,6 +113,39 @@ EXPERT_AROUSAL = {
         for s, w in (("E_gsr_rise", "E_relax"), ("E_gsr_fall", "E_hr_up"),
                      ("E_gsr_fall", "E_alpha_down"))],
     "conflict_groups": [["high", "low"]]}
+# Théorie EXPERTE de la valence (étape H3), écrite d'après la littérature le
+# 2026-11-04 AVANT toute évaluation, jamais ajustée ensuite ; même convention
+# de seuils (±0,5 écart robuste intra-sujet) que l'arousal. Sources vérifiées :
+# (1) asymétrie alpha frontale, modèle approche/retrait (Coan & Allen 2004,
+# Biol. Psychol. 67:7-50) : alpha droit (F4) > gauche (F3) = activation
+# frontale gauche relative = approche -> HIGH ; l'inverse -> LOW ; les
+# auteurs notent que la preuve n'est pas univoque. (2) bêta ET gamma
+# temporaux latéraux plus élevés pour les émotions positives (Zheng, Zhu & Lu
+# 2017, IEEE TAC, base SEED) -> HIGH. (3) décélération cardiaque plus marquée
+# devant les images déplaisantes (Bradley et al. 2001, cité de seconde main)
+# -> LOW, poids faible. Priorité : l'asymétrie frontale l'emporte sur le
+# gamma temporal, le plus exposé à l'EMG des muscles temporaux.
+EXPERT_VALENCE = {
+    "rules": [
+        {"id": "V_faa_left", "conclusion": "high", "quality": {"weight": 1.0},
+         "conditions": [{"field": "eeg_alpha_asymmetry", "op": "gt", "value": 0.5}]},
+        {"id": "V_temporal_fast", "conclusion": "high", "quality": {"weight": 0.7},
+         "conditions": [{"field": "eeg_beta_temporal", "op": "gt", "value": 0.5},
+                        {"field": "eeg_gamma_temporal", "op": "gt", "value": 0.5}]},
+        {"id": "V_faa_right", "conclusion": "low", "quality": {"weight": 1.0},
+         "conditions": [{"field": "eeg_alpha_asymmetry", "op": "lte", "value": -0.5}]},
+        {"id": "V_hr_decel", "conclusion": "low", "quality": {"weight": 0.5},
+         "conditions": [{"field": "ecg_bpm", "op": "lte", "value": -0.5}]}],
+    "priorities": [
+        {"id": "P_V_faa_right_OVER_V_temporal_fast", "stronger": "V_faa_right",
+         "weaker": "V_temporal_fast", "conditions": [],
+         "source": {"type": "expert: asymétrie frontale > gamma temporal (EMG)"}}],
+    "conflict_groups": [["high", "low"]]}
+# Résultat NÉGATIF sur le jeu de développement (23 sujets, 200 permutations) :
+# AUC sujet 0,476 (p 0,92). Désactivée par défaut, rejouable avec
+# HABS_EXPERT_VALENCE=1 (citée comme résultat négatif, jamais ajustée).
+EXPERT_THEORIES = {"arousal": EXPERT_AROUSAL,
+                   **({"valence": EXPERT_VALENCE} if os.getenv("HABS_EXPERT_VALENCE", "0") == "1" else {})}
 # Normalisation des caractéristiques avant modèles et règles : "participant"
 # (z-score intra-participant) ou "none" (valeurs brutes, résultats d'origine).
 NORMALIZE = os.getenv("HABS_NORMALIZE", "participant").strip().lower()
@@ -203,17 +236,54 @@ if QUALITY_AS_PREDICTORS:
     EEG_FEATURES += QUALITY_FEATURES
 PHYSIO_FEATURES = ["ecg_bpm", "ecg_rr_variability", "gsr_median_us",
                    "gsr_std_us", "gsr_slope_us_s", "resp_std", "resp_slow_power"]
-ALL_FEATURES = EEG_FEATURES + PHYSIO_FEATURES          # prédicteurs (z-scorés par sujet)
-# Colonnes des tables écrites et des fenêtres artefact : prédicteurs + qualité.
-TABLE_FEATURES = list(dict.fromkeys(ALL_FEATURES + QUALITY_FEATURES))
+# Évaluation H3d (EXPLORATOIRE, défaut : aucun changement) : promouvoir un
+# groupe de colonnes exploratoires au rang de prédicteurs
+# (HABS_EXTRA_PREDICTORS=a,b, rangées dans leur capteur d'après le préfixe),
+# ou remplacer la physiologie 1-7 s par la fenêtre décalée (HABS_PHYSIO_LATE=1).
+EXTRA_PREDICTORS = [f.strip() for f in os.getenv("HABS_EXTRA_PREDICTORS", "").split(",") if f.strip()]
+PHYSIO_LATE = os.getenv("HABS_PHYSIO_LATE", "0") == "1"
+SENSOR_PHYSIO = {"ecg": ["ecg_bpm", "ecg_rr_variability"],
+                 "gsr": ["gsr_median_us", "gsr_std_us", "gsr_slope_us_s"],
+                 "resp": ["resp_std", "resp_slow_power"]}
+if PHYSIO_LATE:
+    SENSOR_PHYSIO = {m: [f"{f}_late" for f in fs] for m, fs in SENSOR_PHYSIO.items()}
+for _f in EXTRA_PREDICTORS:
+    if _f.split("_")[0] not in ("eeg", "ecg", "gsr", "resp"):
+        raise ValueError(f"HABS_EXTRA_PREDICTORS : capteur inconnu pour {_f!r}")
+    (EEG_FEATURES if _f.startswith("eeg_") else SENSOR_PHYSIO[_f.split("_")[0]]).append(_f)
+ALL_FEATURES = EEG_FEATURES + [f for fs in SENSOR_PHYSIO.values() for f in fs]   # prédicteurs
+# Étape H3 (EXPLORATOIRE) : colonnes calculées et écrites dans les tables,
+# JAMAIS utilisées comme prédicteurs tant qu'elles ne sont pas validées sur le
+# jeu de développement puis figées. Asymétrie alpha moyenne sur toutes les
+# paires frontales homologues (Coan & Allen 2004), rapports θ/β frontal et β/α
+# postérieur, RMSSD (variabilité battement à battement, au lieu du seul SDNN),
+# énergie phasique GSR (dérivée positive moyenne du signal lissé 0,5 s), et
+# toute la physiologie recalculée sur une fenêtre DÉCALÉE (3-10 s après le
+# début de la vidéo) pour la latence de 2-5 s de la réponse électrodermale.
+FRONTAL_PAIRS = [("Fp1", "Fp2"), ("AF3", "AF4"), ("AF7", "AF8"), ("F1", "F2"), ("F3", "F4"),
+                 ("F5", "F6"), ("F7", "F8"), ("FC1", "FC2"), ("FC3", "FC4"), ("FC5", "FC6")]
+LATE_PHYSIO_WINDOW = (3.0, 10.0)
+EXTRA_PHYSIO = ["ecg_rmssd", "gsr_phasic_us_s"]
+EXPLORATORY_FEATURES = (["eeg_alpha_asymmetry_pairs", "eeg_theta_beta_frontal",
+                         "eeg_beta_alpha_posterior"] + EXTRA_PHYSIO
+                        + [f"{f}_late" for f in PHYSIO_FEATURES + EXTRA_PHYSIO])
+# Colonnes des tables écrites et des fenêtres artefact : prédicteurs + qualité
+# + colonnes exploratoires.
+TABLE_FEATURES = list(dict.fromkeys(ALL_FEATURES + PHYSIO_FEATURES + QUALITY_FEATURES
+                                    + EXPLORATORY_FEATURES))
+if set(EXTRA_PREDICTORS) - set(EXPLORATORY_FEATURES):
+    raise ValueError(f"HABS_EXTRA_PREDICTORS inconnues : {sorted(set(EXTRA_PREDICTORS) - set(EXPLORATORY_FEATURES))}")
+# z-score par sujet : toutes les colonnes sauf la qualité (seuils physiques) ;
+# les colonnes exploratoires le sont aussi, sans jamais devenir prédicteurs.
+NORM_FEATURES = [f for f in TABLE_FEATURES if QUALITY_AS_PREDICTORS or f not in QUALITY_FEATURES]
+# Arguments épistémiques : prédicteurs + qualité, comme en v2 (pas les colonnes
+# exploratoires, pour ne pas changer la couche épistémique en douce).
+EPISTEMIC_FEATURES = list(dict.fromkeys(EEG_FEATURES + PHYSIO_FEATURES + QUALITY_FEATURES))
 if RULE_EXCLUDE - set(TABLE_FEATURES):      # une faute de frappe ne doit pas passer
     raise ValueError(f"HABS_RULE_EXCLUDE inconnues : {sorted(RULE_EXCLUDE - set(TABLE_FEATURES))}")
 RULE_FEATURES = [f for f in ALL_FEATURES if f not in RULE_EXCLUDE]
 # Experts par capteur (famille « multimodal ») et ablations leave-one-out.
-MODALITY_FEATURES = {"eeg": EEG_FEATURES,
-                     "ecg": ["ecg_bpm", "ecg_rr_variability"],
-                     "gsr": ["gsr_median_us", "gsr_std_us", "gsr_slope_us_s"],
-                     "resp": ["resp_std", "resp_slow_power"]}
+MODALITY_FEATURES = {"eeg": EEG_FEATURES, **SENSOR_PHYSIO}
 MODEL_SETS = {"eeg": EEG_FEATURES, "multi": ALL_FEATURES,
               **{m: f for m, f in MODALITY_FEATURES.items() if m != "eeg"},
               **{f"multi_minus_{m}": [c for c in ALL_FEATURES if c not in f]
@@ -316,6 +386,13 @@ def read_window(reader, layout: dict, start_s: float, seconds: float) -> dict:
         result["eeg_names"].append(name)
         result["eeg_fs"] = fs
     result["eeg"] = np.vstack(eeg_samples)
+    result.update(read_physio(reader, layout, start_s, seconds))
+    return result
+
+
+def read_physio(reader, layout: dict, start_s: float, seconds: float) -> dict:
+    sample_counts = reader.getNSamples()
+    result = {}
     for sensor in ("ecg", "gsr", "resp"):
         result[sensor] = None
         if not layout[sensor]:
@@ -327,6 +404,20 @@ def read_window(reader, layout: dict, start_s: float, seconds: float) -> dict:
         result[sensor] = (np.asarray(reader.readSignal(idx, a, n), dtype=float),
                           fs, unit)
     return result
+
+
+# Exploratoire (H3) : physiologie de la fenêtre décalée LATE_PHYSIO_WINDOW
+# (bornée par la fin de l'événement et de l'enregistrement), suffixe _late.
+def late_physio(reader, layout: dict, onset: float, event_duration: float,
+                recording_duration: float) -> dict:
+    lo, hi = LATE_PHYSIO_WINDOW
+    start = onset + lo
+    seconds = min(hi, event_duration) - lo
+    seconds = min(seconds, recording_duration - start - .03)
+    if seconds < 3.0:
+        return {}
+    feats = physiological_features(read_physio(reader, layout, start, seconds))
+    return {f"{k}_late": v for k, v in feats.items()}
 
 
 # Rôle : extraire des caractéristiques EEG informatives et un indicateur de
@@ -393,6 +484,14 @@ def eeg_features(data: np.ndarray, names: list[str], fs: float) -> dict:
             np.log1p(p["F4"]) - np.log1p(p["F3"]))
     except KeyError:
         pass
+    # Exploratoire (H3) : même contraste moyenné sur les paires disponibles,
+    # rapports de bandes (différences de log1p des médianes régionales).
+    alpha = {n.lower(): v for n, v in zip(names, band_power["alpha"])}
+    pairs = [np.log1p(alpha[r.lower()]) - np.log1p(alpha[l.lower()])
+             for l, r in FRONTAL_PAIRS if l.lower() in alpha and r.lower() in alpha]
+    result["eeg_alpha_asymmetry_pairs"] = float(np.mean(pairs)) if pairs else float("nan")
+    result["eeg_theta_beta_frontal"] = result["eeg_theta_frontal"] - result["eeg_beta_frontal"]
+    result["eeg_beta_alpha_posterior"] = result["eeg_beta_posterior"] - result["eeg_alpha_posterior"]
     return result
 
 
@@ -402,7 +501,7 @@ def eeg_features(data: np.ndarray, names: list[str], fs: float) -> dict:
 # selon la table de calibration HABS (µV -> µS), respiration résumée par sa
 # dispersion et son énergie lente. Un capteur absent reste NaN : jamais zéro.
 def physiological_features(raw: dict) -> dict:
-    output = {k: float("nan") for k in PHYSIO_FEATURES}
+    output = {k: float("nan") for k in PHYSIO_FEATURES + EXTRA_PHYSIO}
     ecg = raw.get("ecg")
     if ecg is not None:
         values, fs, _ = ecg
@@ -422,6 +521,8 @@ def physiological_features(raw: dict) -> dict:
                 if len(rr) >= 2:
                     output["ecg_bpm"] = float(60 / np.median(rr))
                     output["ecg_rr_variability"] = float(np.std(rr))
+                if len(rr) >= 3:
+                    output["ecg_rmssd"] = float(np.sqrt(np.mean(np.diff(rr) ** 2)))
             except (ValueError, FloatingPointError):
                 pass
     gsr = raw.get("gsr")
@@ -453,6 +554,10 @@ def physiological_features(raw: dict) -> dict:
                 x -= x.mean()
                 output["gsr_slope_us_s"] = float(
                     np.dot(x, us - us.mean()) / max(np.dot(x, x), 1e-12))
+                k = max(1, int(round(.5 * fs)))
+                smooth = np.convolve(us, np.ones(k) / k, mode="valid")
+                if len(smooth) > 1:
+                    output["gsr_phasic_us_s"] = float(np.mean(np.clip(np.diff(smooth) * fs, 0, None)))
     resp = raw.get("resp")
     if resp is not None:
         values, fs, _ = resp
@@ -618,16 +723,22 @@ def index_labels(path: Path) -> dict:
             continue
         if not key[1] or not key[3] or key[3] == "nan":
             continue
-        label = target_label(row)
-        if label is None:
+        # Tous les essais notés sont gardés avec leurs deux notes (table
+        # rated_features.tsv : valence ET arousal évaluables sur les mêmes
+        # lignes) ; label = cible courante, None si la note vaut 5 ou manque.
+        info = {"label": target_label(row),
+                **{f"rating_{d}": pd.to_numeric(row.get(f"rating_{d}"), errors="coerce")
+                   for d in ("valence", "arousal")}}
+        if info["label"] is None and all(pd.isna(info[f"rating_{d}"]) for d in ("valence", "arousal")):
             continue
         if key in unique:
             duplicates.add(key)
         else:
-            unique[key] = label
+            unique[key] = info
     for key in duplicates:
         unique.pop(key, None)
-    print(f"[LABELS] cible={TARGET} : {len(unique)} étiquettes uniques fiables; "
+    print(f"[LABELS] cible={TARGET} : {sum(v['label'] is not None for v in unique.values())} "
+          f"étiquettes uniques fiables ({len(unique)} essais notés) ; "
           f"{len(duplicates)} clés ambiguës exclues")
     return unique
 
@@ -658,28 +769,29 @@ def collect_labeled(data_dir: Path, labels: dict) -> list[dict]:
             except (ValueError, TypeError):
                 continue
             video = str(event.get("media_file") or "").strip().lower().split("/")[-1]
-            label = labels.get((participant, day, marker, video))
-            if label is not None:
-                matches.append((event, onset, label))
+            info = labels.get((participant, day, marker, video))
+            if info is not None:
+                matches.append((event, onset, info))
         if not matches:
             continue
-        print(f"[TRAIN] {bdf.name} : {len(matches)} essais appariés")
+        print(f"[TRAIN] {bdf.name} : {len(matches)} essais notés appariés")
         try:
             with pyedflib.EdfReader(str(bdf)) as reader:
                 layout = sensor_layout(bdf, reader)
                 duration = float(reader.getFileDuration())
-                for event, onset, label in matches[:MAX_TRIALS]:
+                for event, onset, info in matches[:MAX_TRIALS]:
                     w = choose_window(onset, float(event.get("duration_s") or 0),
                                       duration)
                     if w is None:
                         continue
                     try:
                         feat = featurize_window(reader, layout, *w)
+                        feat.update(late_physio(reader, layout, onset,
+                                                float(event.get("duration_s") or 0), duration))
                         rows.append({"participant": participant,
                                      "recording": bdf.stem,
                                      "marker": int(event["marker_id"]),
-                                     "video": event.get("media_file"),
-                                     "label": label, **feat})
+                                     "video": event.get("media_file"), **info, **feat})
                         used_participants.add(participant)
                     except (ValueError, OSError) as exc:
                         print(f"  [SKIP essai] {exc}")
@@ -1629,6 +1741,31 @@ def rule_score(ruled: dict, prior_high: float) -> float:
 # dépend pas des labels : matrices préparées de chaque sous-pli et matrices
 # de Gram de chaque (jeu de features, alpha). Ne reste à refaire que Zᵀ·Y et
 # la résolution des petits systèmes, d'où les permutations bien plus rapides.
+# H3c (RETENUE pour la théorie experte arousal, jeu de développement) : lecture CONTINUE d'une base de règles, pour que les
+# essais sans décision ne soient plus tous ex aequo (AUC). Activation douce de
+# chaque condition σ(marge / τ), marge = distance signée au seuil en écarts
+# robustes, τ = 0,25 fixé a priori ; score = Σ poids x (+1 high, -1 low) x
+# activation, ramené dans [0, 1] par σ. Lecture seulement : les décisions et
+# leur justification restent celles du point fixe NOESIS.
+SOFT_TAU = 0.25
+
+
+def soft_rule_score(knowledge: dict, facts: dict, tau: float = SOFT_TAU) -> float:
+    total = 0.0
+    for rule in knowledge["rules"]:
+        act = 1.0
+        for c in rule["conditions"]:
+            x = float(facts.get(c["field"], np.nan))
+            if not np.isfinite(x):
+                act = 0.0
+                break
+            margin = x - c["value"] if c["op"] == "gt" else c["value"] - x
+            act *= float(1 / (1 + np.exp(-np.clip(margin / tau, -50, 50))))
+        total += (1.0 if rule["conclusion"] == "high" else -1.0) * rule["quality"].get("weight", 1.0) * act
+    return float(1 / (1 + np.exp(-total)))
+
+
+
 def cross_validate(train: list[dict], verbose: bool = True, cache: dict | None = None) -> dict:
     labels_all = [r["label"] for r in train]
     people = np.asarray([r["participant"] for r in train])
@@ -1708,9 +1845,9 @@ def normalize_by_participant(rows: list[dict], reference: list[dict] | None = No
     for person in sorted(set(r["participant"] for r in rows)):
         idx = [i for i, r in enumerate(rows) if r["participant"] == person]
         ref = [r for r in reference if r["participant"] == person] or [rows[i] for i in idx]
-        x = np.asarray([[rows[i].get(c, np.nan) for c in ALL_FEATURES] for i in idx], float)
+        x = np.asarray([[rows[i].get(c, np.nan) for c in NORM_FEATURES] for i in idx], float)
         x[~np.isfinite(x)] = np.nan
-        xr = np.asarray([[r.get(c, np.nan) for c in ALL_FEATURES] for r in ref], float)
+        xr = np.asarray([[r.get(c, np.nan) for c in NORM_FEATURES] for r in ref], float)
         xr[~np.isfinite(xr)] = np.nan
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)   # colonnes toutes NaN
@@ -1719,7 +1856,7 @@ def normalize_by_participant(rows: list[dict], reference: list[dict] | None = No
             scale = np.where(scale > 1e-12, scale, np.nanstd(xr, axis=0))
         z = (x - med) / np.where(scale > 1e-12, scale, 1.0)
         for k, i in enumerate(idx):
-            out[i].update(zip(ALL_FEATURES, z[k].tolist()))
+            out[i].update(zip(NORM_FEATURES, z[k].tolist()))
     return out
 
 
@@ -1910,9 +2047,14 @@ def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
     if EPISTEMIC:
         ruled["stable_epistemic"] = [reason_with_rules(kb["stable"], r, b)
                                      for r, b in zip(test, beliefs)]
-    if TARGET == "arousal":
+    if TARGET in EXPERT_THEORIES:
         # Théorie experte zero-shot : rien n'est appris, le train n'est pas lu.
-        ruled["expert"] = [reason_with_rules(EXPERT_AROUSAL, r) for r in test]
+        # expert_soft : mêmes décisions, lecture continue soft_rule_score
+        # (seule idée H3 retenue sur le jeu de développement, arousal).
+        theory = EXPERT_THEORIES[TARGET]
+        ruled["expert"] = [reason_with_rules(theory, r) for r in test]
+        ruled["expert_soft"] = [dict(v, score_high=soft_rule_score(theory, r))
+                                for v, r in zip(ruled["expert"], test)]
     learned = train_priorities(kb["stable"], train) if LEARN_PRIORITIES else None
     if learned is not None:
         decided = [decide_with_priorities(kb["stable"], learned, r) for r in test]
@@ -1958,6 +2100,7 @@ def fold_outputs(fit: dict, train: list[dict], test: list[dict],
                  raw_test: list[dict]) -> dict:
     out = {"y": [r["label"] for r in test],
            "majority": [Counter(r["label"] for r in train).most_common(1)[0][0]] * len(test)}
+    out["model_names"] = list(fit["models"])
     for name, (scores, labels) in fit["models"].items():   # eeg, multi, capteurs, ablations
         out[name] = [labels[i] for i in np.argmax(scores, axis=1)]
     for name, ruled in fit["ruled"].items():
@@ -2004,7 +2147,7 @@ def summarize(outs: list[dict]) -> tuple[dict, dict]:
         return [v for o in outs for v in o[key]]
     y = cat("y")
     headline = {"accuracy_majority": accuracy(cat("majority"), y)}
-    for name in [n for n in (*MODEL_SETS, "multi_routed") if n in outs[0]]:
+    for name in outs[0]["model_names"]:
         headline[f"accuracy_{name}"] = accuracy(cat(name), y)
     variants = [k[len("status_"):] for k in outs[0] if k.startswith("status_")]
     for name in variants:
@@ -2050,7 +2193,7 @@ def learn_epistemic(artefacts: list[dict], train_people: set[str]) -> tuple[dict
     train = [artefacts[i] for i in idx]
     if len({a["label"] for a in train}) < 2:
         return None, {"status": "NO_ARTEFACT_TRAINING_DATA", "train_windows": len(train)}
-    kb = learn_rules(train, TABLE_FEATURES, "label", [i + 2 for i in idx],
+    kb = learn_rules(train, EPISTEMIC_FEATURES, "label", [i + 2 for i in idx],
                      subjects=[a["participant"] for a in train])
     held = [a for a in artefacts if a["participant"] not in train_people]
     verdicts = [reason_with_rules(kb, a) for a in held]
@@ -2356,9 +2499,10 @@ def inject_failure(row: dict, kind: str, rng: np.random.Generator | None = None,
 
 # Rôle : règles dont une prémisse lit un capteur jugé non fiable (à saper).
 def rules_on_unreliable(knowledge: dict, reliable: dict) -> set[str]:
-    modality = {f: m for m, fs in MODALITY_FEATURES.items() for f in fs}
+    # Capteur d'une prémisse = préfixe du nom (eeg_, ecg_, gsr_, resp_).
     return {r["id"] for r in knowledge["rules"]
-            if any(not reliable[modality.get(c["field"], "eeg")] for c in r["conditions"])}
+            if any(not reliable.get(c["field"].split("_")[0], reliable["eeg"])
+                   for c in r["conditions"])}
 
 
 # Rôle : expérience de pannes (critère principal « temps réel »).
@@ -2638,7 +2782,11 @@ def process(data_dir: Path, out_dir: Path) -> None:
                        if (data_dir / n).is_file()), None)
     print(f"[LABELS] fichier : {label_path.name if label_path else 'AUCUN'}")
     labels = index_labels(label_path) if label_path else {}
-    labeled = collect_labeled(data_dir, labels)
+    rated = collect_labeled(data_dir, labels)
+    pd.DataFrame(rated, columns=["participant", "recording", "marker", "video", "label",
+                                 "rating_valence", "rating_arousal", *TABLE_FEATURES]).to_csv(
+        out_dir / "rated_features.tsv", sep="\t", index=False)
+    labeled = [r for r in rated if r["label"] is not None]
     pd.DataFrame(labeled, columns=["participant", "recording", "marker", "video",
                                         "label", *TABLE_FEATURES]).to_csv(
         out_dir / "labeled_features.tsv", sep="\t", index=False)
@@ -2788,6 +2936,25 @@ def self_test() -> None:
     # GSR brut en µV étiqueté "uS" (cas du sample/) : conductance plausible.
     gsr = physiological_features({"gsr": (np.full(500, -1.88e6), 1000.0, "uS")})
     assert 0 < gsr["gsr_median_us"] < 100, gsr
+    # Colonnes exploratoires (H3) : asymétrie F4-F3 = moyenne des paires quand
+    # seule F3/F4 existe ; θ/β = différence des log ; GSR constant -> phasique
+    # nul ; RR alternés 0,8/1,0 s (14 et 13) -> RMSSD 0,2 s ; jamais des prédicteurs.
+    assert np.isclose(features["eeg_alpha_asymmetry_pairs"], features["eeg_alpha_asymmetry"])
+    assert np.isclose(features["eeg_theta_beta_frontal"],
+                      features["eeg_theta_frontal"] - features["eeg_beta_frontal"])
+    flat = physiological_features({"gsr": (np.full(3000, -1.88e6), 1000.0, "uS")})
+    assert abs(flat["gsr_phasic_us_s"]) < 1e-9, flat
+    beats = np.zeros(int(30 * fs))
+    beats[np.cumsum([int(fs * (.8 if k % 2 else 1.0)) for k in range(28)])] = 1.0
+    ecg = physiological_features({"ecg": (np.convolve(beats, np.hanning(9), "same"), fs, "uV")})
+    assert abs(ecg["ecg_rmssd"] - .2) < .01 and abs(ecg["ecg_bpm"] - 75.0) < 1, ecg   # médiane RR = 0,8 s
+    if not (EXTRA_PREDICTORS or PHYSIO_LATE):
+        assert not set(EXPLORATORY_FEATURES) & set(ALL_FEATURES + RULE_FEATURES)
+    # Lecture continue (H3c) : plus de marge vers HIGH -> score plus haut ;
+    # aucune prémisse mesurée -> 0,5 (pas d'information).
+    lo = soft_rule_score(EXPERT_AROUSAL, {"gsr_slope_us_s": .6})
+    hi = soft_rule_score(EXPERT_AROUSAL, {"gsr_slope_us_s": 1.5})
+    assert .5 < lo < hi < 1 and soft_rule_score(EXPERT_AROUSAL, {}) == .5
     # Tests repris de hackathon_agent_lab/tests/test_rule_learning.py, les
     # booléens codés 0/1 : l'exception spécifique (pas de pré-accord MAIS
     # urgence client) doit primer sur la règle générale (pas de pré-accord).
@@ -2947,7 +3114,7 @@ def self_test() -> None:
           "hold-out participant, refus qualité, unité GSR, règles + exceptions, "
           "normalisation robuste, stabilité inter-sujets, AUC et lecture v27, plis, "
           "gradient U2 = différences finies, priorités composées, sape épistémique, "
-          "quorum de capteurs, pannes de capteurs, accélérations exactes (conjonctions, ridge en deux temps), pannes trompeuses, routage NOESIS des capteurs, qualité hors prédicteurs (v2).")
+          "quorum de capteurs, pannes de capteurs, accélérations exactes (conjonctions, ridge en deux temps), pannes trompeuses, routage NOESIS des capteurs, qualité hors prédicteurs (v2), colonnes exploratoires H3.")
 
 
 # Rôle : autoriser le test Python direct sans contourner l'interface HABS.
