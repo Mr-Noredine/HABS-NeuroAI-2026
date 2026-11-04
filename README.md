@@ -112,7 +112,7 @@ Open them with your **results link**:
   → *Connect to a resource* → *Blob container* → *SAS URL* → paste.
   `out/` holds a folder per job, `logs/` the full output.
 - or `export HABS_SAS='<your link>'`, then `habs status` · `habs watch` · `habs ls` ·
-  `habs logs` · `habs get`. .
+  `habs logs` · `habs get`. 
 
 ---
 
