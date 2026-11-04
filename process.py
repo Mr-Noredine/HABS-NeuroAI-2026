@@ -192,6 +192,15 @@ ALL_FEATURES = EEG_FEATURES + PHYSIO_FEATURES
 if RULE_EXCLUDE - set(ALL_FEATURES):        # une faute de frappe ne doit pas passer
     raise ValueError(f"HABS_RULE_EXCLUDE inconnues : {sorted(RULE_EXCLUDE - set(ALL_FEATURES))}")
 RULE_FEATURES = [f for f in ALL_FEATURES if f not in RULE_EXCLUDE]
+# Experts par capteur (famille « multimodal ») et ablations leave-one-out.
+MODALITY_FEATURES = {"eeg": EEG_FEATURES,
+                     "ecg": ["ecg_bpm", "ecg_rr_variability"],
+                     "gsr": ["gsr_median_us", "gsr_std_us", "gsr_slope_us_s"],
+                     "resp": ["resp_std", "resp_slow_power"]}
+MODEL_SETS = {"eeg": EEG_FEATURES, "multi": ALL_FEATURES,
+              **{m: f for m, f in MODALITY_FEATURES.items() if m != "eeg"},
+              **{f"multi_minus_{m}": [c for c in ALL_FEATURES if c not in f]
+                 for m, f in MODALITY_FEATURES.items()}}
 
 # Facteurs de conversion : le spectre EEG est calculé en µV²/Hz.
 TO_UV = {"v": 1e6, "mv": 1e3, "uv": 1.0, "µv": 1.0,
@@ -715,17 +724,26 @@ def participant_folds(rows: list[dict], k: int | None = None) -> list[tuple[np.n
 # PAR LES SEULES STATISTIQUES DU TRAIN, régression ridge sur les labels one-hot
 # et normalisation softmax des scores. Les scores ne sont PAS des probabilités
 # calibrées. Aucun label de test ne sert à calculer ces transformations.
+def feature_matrix(rows: list[dict], cols: list[str]) -> np.ndarray:
+    x = np.asarray([[r.get(c, np.nan) for c in cols] for r in rows], float)
+    x[~np.isfinite(x)] = np.nan
+    return x
+
+
 def ridge_scores(train_rows: list[dict], test_rows: list[dict],
                  cols: list[str], alpha: float = 8.0) -> tuple[np.ndarray, list[str]]:
-    xtr = np.asarray([[r.get(c, np.nan) for c in cols] for r in train_rows], float)
-    xte = np.asarray([[r.get(c, np.nan) for c in cols] for r in test_rows], float)
-    xtr[~np.isfinite(xtr)] = np.nan
-    xte[~np.isfinite(xte)] = np.nan
+    return ridge_arrays(feature_matrix(train_rows, cols), [r["label"] for r in train_rows],
+                        feature_matrix(test_rows, cols), alpha)
+
+
+# Même calcul sur des tableaux déjà construits : la validation croisée et les
+# experts par capteur réutilisent une seule matrice par jeu de features.
+def ridge_arrays(xtr: np.ndarray, labels_tr: list[str], xte: np.ndarray,
+                 alpha: float = 8.0) -> tuple[np.ndarray, list[str]]:
     count = np.sum(np.isfinite(xtr), axis=0)
-    sorted_vals = np.where(np.isfinite(xtr), xtr, np.nan)
     # Pas de RuntimeWarning pour les colonnes totalement manquantes.
-    median = np.asarray([np.median(sorted_vals[np.isfinite(sorted_vals[:, j]), j])
-                         if count[j] else 0 for j in range(len(cols))])
+    median = np.asarray([np.median(xtr[np.isfinite(xtr[:, j]), j]) if count[j] else 0
+                         for j in range(xtr.shape[1])])
     xtr = np.where(np.isfinite(xtr), xtr, median)
     xte = np.where(np.isfinite(xte), xte, median)
     mu = xtr.mean(axis=0)
@@ -735,9 +753,9 @@ def ridge_scores(train_rows: list[dict], test_rows: list[dict],
     xte = np.clip((xte - mu) / sd, -5, 5)
     xtr = np.column_stack([np.ones(len(xtr)), xtr])
     xte = np.column_stack([np.ones(len(xte)), xte])
-    labels = sorted(set(r["label"] for r in train_rows))
-    y = np.asarray([[float(r["label"] == label) for label in labels]
-                    for r in train_rows])
+    labels = sorted(set(labels_tr))
+    y = (np.asarray(labels_tr, dtype=object)[:, None] == np.asarray(labels, dtype=object)[None, :]
+         ).astype(float)
     # Ridge, intercept non pénalisé ; alpha choisi par validation croisée.
     reg = np.eye(xtr.shape[1]) * alpha
     reg[0, 0] = 0.0
@@ -1008,7 +1026,10 @@ def learn_rules(rows: list[dict], features: list[str], target: str,
 # Amgoud-Dimopoulos-Moraitis KR'08) chaque règle pratique applicable dont une
 # prémisse est une caractéristique EEG : attaque à sens unique, l'épistémique
 # l'emporte toujours, et aucune règle pratique ne peut attaquer la croyance.
-def reason_with_rules(knowledge: dict, facts: dict, contaminated: str | None = None) -> dict:
+# sapped : identifiants d'arguments sapés nommément (ex. le vote d'un capteur
+# jugé défaillant), par la même attaque épistémique à sens unique.
+def reason_with_rules(knowledge: dict, facts: dict, contaminated: str | None = None,
+                      sapped: set[str] | None = None) -> dict:
     applicable = {r["id"] for r in knowledge["rules"]
                   if all(condition_holds(c, facts) for c in r["conditions"])}
     rules = [r for r in knowledge["rules"] if r["id"] in applicable]
@@ -1050,6 +1071,14 @@ def reason_with_rules(knowledge: dict, facts: dict, contaminated: str | None = N
             if any(c["field"].startswith("eeg_") for c in rule["conditions"]):
                 relations.append((f"undermine:{rule['id']}", belief, f"arg:{rule['id']}"))
                 undermined.append(rule["id"])
+    targets = [r["id"] for r in rules if sapped and r["id"] in sapped and r["id"] not in undermined]
+    if targets:
+        nodes.add("epistemic:invalid")
+        premises.add("epistemic:invalid")
+        asserted.add("epistemic:invalid")
+        for rid in targets:
+            relations.append((f"undermine:{rid}", "epistemic:invalid", f"arg:{rid}"))
+            undermined.append(rid)
     nodes, relations = closed_completion(nodes, relations, premises, asserted)
     states, iterations, reached = solve_fixed_point(nodes, relations)
     traces = [{"rule_id": r["id"], "conclusion": r["conclusion"],
@@ -1094,16 +1123,22 @@ def conflict_cases(knowledge: dict, rows: list[dict]) -> list[tuple[list[int], l
 
 
 # Rôle : empaqueter des cas de tailles différentes pour un calcul vectorisé.
+# Les cas identiques (mêmes règles applicables, mêmes cibles) sont regroupés
+# avec un poids égal à leur nombre : perte et gradient strictement identiques,
+# calcul beaucoup plus court (4 capteurs -> au plus 3^4 x 2 configurations).
 def _pack(cases: list, conclusions: list[str]) -> dict:
-    k = max(len(app) for app, _ in cases)
-    R = np.zeros((len(cases), k), int)
-    M = np.zeros((len(cases), k), bool)
-    T = np.zeros((len(cases), k))
-    for c, (app, target) in enumerate(cases):
+    counts = Counter((tuple(app), tuple(target)) for app, target in cases)
+    unique = list(counts)
+    k = max(len(app) for app, _ in unique)
+    R = np.zeros((len(unique), k), int)
+    M = np.zeros((len(unique), k), bool)
+    T = np.zeros((len(unique), k))
+    for c, (app, target) in enumerate(unique):
         R[c, :len(app)], M[c, :len(app)], T[c, :len(app)] = app, True, target
     concl = np.asarray(conclusions, dtype=object)[R]
     A = M[:, :, None] & M[:, None, :] & (concl[:, :, None] != concl[:, None, :])
-    return {"R": R, "M": M, "T": T, "A": A}
+    return {"R": R, "M": M, "T": T, "A": A,
+            "w": np.asarray([counts[u] for u in unique], float)}
 
 
 def _exclusive_prod(x: np.ndarray) -> np.ndarray:
@@ -1136,11 +1171,12 @@ def _u2_loss_grad(theta: np.ndarray, rho: float, pack: dict, steps: int,
         dis = np.where(A, 1 - (1 - O[:, :, None]) * W, 1.0)
         I = (1 - damping) * I + damping * dis.prod(axis=1)
         O = (1 - damping) * O + damping * (1 - (1 - eff).prod(axis=1))
-    n = 2 * M.sum()
-    loss = float((((I - T) ** 2 + (O - (1 - T)) ** 2) * M).sum() / n)
+    Mw = M * pack.get("w", np.ones(len(M)))[:, None]          # poids des cas regroupés
+    n = 2 * Mw.sum()
+    loss = float((((I - T) ** 2 + (O - (1 - T)) ** 2) * Mw).sum() / n)
     if not grad:
         return loss, I, O
-    gI, gO = 2 * (I - T) * M / n, 2 * (O - (1 - T)) * M / n
+    gI, gO = 2 * (I - T) * Mw / n, 2 * (O - (1 - T)) * Mw / n
     gW = np.zeros(W.shape)
     for I_t, O_t in reversed(history):
         eff = np.where(A, I_t[:, :, None] * W, 0.0)
@@ -1195,6 +1231,7 @@ def train_priorities(knowledge: dict, rows: list[dict]) -> dict:
     loss, I, O = _u2_loss_grad(params["theta"], params["rho"], pack,
                                PRIORITY_STEPS, PRIORITY_DAMPING, grad=False)
     exact = (((I >= .5) == (pack["T"] == 1)) & ((O >= .5) == (pack["T"] == 0)) | ~pack["M"]).all(axis=1)
+    exact = float((exact * pack["w"]).sum() / pack["w"].sum())       # part des cas d'origine
     bt, bt_state = {"theta": rng.normal(0, .1, len(rules))}, {}
     win = np.asarray([p[0] for p in pairs], int)
     lose = np.asarray([p[1] for p in pairs], int)
@@ -1213,7 +1250,7 @@ def train_priorities(knowledge: dict, rows: list[dict]) -> dict:
     return {"conflict_cases": len(cases), "pairs": len(pairs), "trained": True,
             "theta": params["theta"], "beta": float(np.log1p(np.exp(params["rho"]))),
             "bt_theta": bt["theta"], "loss_initial": round(first, 6), "loss_final": round(loss, 6),
-            "train_exact_match": round(float(exact.mean()), 4),
+            "train_exact_match": round(exact, 4), "distinct_cases": int(len(pack["w"])),
             "u2_vs_bt_rank_correlation": None if agree is None or not np.isfinite(agree) else round(agree, 4)}
 
 
@@ -1229,11 +1266,15 @@ def decide_with_priorities(knowledge: dict, learned: dict, facts: dict) -> dict:
     concl = [rules[i]["conclusion"] for i in app]
     result = {}
     if len(set(concl)) >= 2:
-        pack = _pack([(app, [0.0] * len(app))], [r["conclusion"] for r in rules])
-        rho = float(np.log(np.expm1(max(learned["beta"], 1e-6))))
-        _, I, O = _u2_loss_grad(learned["theta"], rho, pack, PRIORITY_STEPS,
-                                PRIORITY_DAMPING, grad=False)
-        I, O = I[0, :len(app)], O[0, :len(app)]
+        # Même ensemble de règles applicables -> même point fixe : mis en cache.
+        cache = learned.setdefault("_cache", {})
+        if tuple(app) not in cache:
+            pack = _pack([(app, [0.0] * len(app))], [r["conclusion"] for r in rules])
+            rho = float(np.log(np.expm1(max(learned["beta"], 1e-6))))
+            _, I, O = _u2_loss_grad(learned["theta"], rho, pack, PRIORITY_STEPS,
+                                    PRIORITY_DAMPING, grad=False)
+            cache[tuple(app)] = (I[0, :len(app)], O[0, :len(app)])
+        I, O = cache[tuple(app)]
     else:
         I, O = np.ones(len(app)), np.zeros(len(app))
     accepted = sorted({c for c, i, o in zip(concl, I, O) if i >= .5 and o < .5})
@@ -1503,44 +1544,51 @@ def rule_score(ruled: dict, prior_high: float) -> float:
 # Pour chaque pli et chaque alpha, on entraîne sur les autres participants et
 # on mesure l'accuracy sur le participant retiré, à côté du classifieur
 # majoritaire du pli. On retient l'alpha de meilleure moyenne ; à égalité, le
-# plus régularisé. EEG seul et multimodal ont chacun leur alpha.
+# plus régularisé. Chaque jeu de MODEL_SETS (EEG, multimodal, chaque capteur,
+# ablations) a son alpha. Les prédictions HORS-PLI de l'alpha retenu sont
+# gardées (clé "_oof", non écrite dans metrics.json) : elles fixent le seuil de
+# la porte qualité et entraînent l'arbitrage entre capteurs sans optimisme.
 def cross_validate(train: list[dict], verbose: bool = True) -> dict:
-    sets = {"eeg_only": EEG_FEATURES, "multimodal": ALL_FEATURES}
+    labels_all = [r["label"] for r in train]
+    people = np.asarray([r["participant"] for r in train])
+    X = {name: feature_matrix(train, cols) for name, cols in MODEL_SETS.items()}
     folds = []
-    # Prédictions hors-pli du multimodal (confiance, correct) pour chaque
-    # alpha : elles servent à fixer le seuil de la porte qualité.
-    oof = {a: ([], []) for a in RIDGE_ALPHAS}
-    for person in sorted(set(r["participant"] for r in train)):
-        fit = [r for r in train if r["participant"] != person]
-        val = [r for r in train if r["participant"] == person]
-        truth = [r["label"] for r in val]
-        majority = Counter(r["label"] for r in fit).most_common(1)[0][0]
+    oof = {name: {a: [None] * len(train) for a in RIDGE_ALPHAS} for name in MODEL_SETS}
+    for person in sorted(set(people)):
+        fit, val = np.flatnonzero(people != person), np.flatnonzero(people == person)
+        truth = [labels_all[i] for i in val]
+        fit_labels = [labels_all[i] for i in fit]
+        majority = Counter(fit_labels).most_common(1)[0][0]
         fold = {"held_out": person, "fit_trials": len(fit), "val_trials": len(val),
                 "majority_baseline": accuracy([majority] * len(val), truth)}
-        for name, cols in sets.items():
+        for name in MODEL_SETS:
             fold[name] = {}
             for alpha in RIDGE_ALPHAS:
-                scores, labels = ridge_scores(fit, val, cols, alpha)
+                scores, labels = ridge_arrays(X[name][fit], fit_labels, X[name][val], alpha)
                 pred = [labels[i] for i in np.argmax(scores, axis=1)]
                 fold[name][str(alpha)] = accuracy(pred, truth)
-                if name == "multimodal":
-                    oof[alpha][0].extend(scores.max(axis=1).tolist())
-                    oof[alpha][1].extend(p == t for p, t in zip(pred, truth))
+                for j, i in enumerate(val):
+                    oof[name][alpha][i] = (pred[j], float(scores[j].max()),
+                                           float(scores[j][labels.index("high")]) if "high" in labels
+                                           else float("nan"))
         folds.append(fold)
         if verbose:
             print(f"[CV] pli {person} : majorité {fold['majority_baseline']}, "
-                  f"EEG {fold['eeg_only']}, multimodal {fold['multimodal']}")
+                  f"EEG {fold['eeg']}, multimodal {fold['multi']}")
     mean = {name: {str(a): round(float(np.mean([f[name][str(a)] for f in folds])), 4)
-                   for a in RIDGE_ALPHAS} for name in sets}
+                   for a in RIDGE_ALPHAS} for name in MODEL_SETS}
     selected = {name: max(RIDGE_ALPHAS, key=lambda a: (mean[name][str(a)], a))
-                for name in sets}
-    conf, correct = (np.asarray(v, float) for v in oof[selected["multimodal"]])
+                for name in MODEL_SETS}
+    best = {name: oof[name][selected[name]] for name in MODEL_SETS}
+    conf = np.asarray([o[1] for o in best["multi"]])
+    correct = np.asarray([o[0] == t for o, t in zip(best["multi"], labels_all)])
     return {"scheme": "leave-one-participant-out sur le train uniquement",
             "folds": folds, "mean_accuracy": mean,
             "mean_majority_baseline": round(float(np.mean(
                 [f["majority_baseline"] for f in folds])), 4),
             "selected_alpha": selected,
-            "quality_gate_threshold": select_threshold(conf, correct.astype(bool))}
+            "quality_gate_threshold": select_threshold(conf, correct),
+            "_oof": best}
 
 
 # Rôle : retirer ce qui distingue un participant d'un autre (rythme cardiaque
@@ -1576,6 +1624,66 @@ def normalize_by_participant(rows: list[dict], reference: list[dict] | None = No
     return out
 
 
+# ---------------------------------------------------------------------------
+# Famille « multimodal » : un expert ridge par capteur, arbitré par NOESIS.
+# ---------------------------------------------------------------------------
+
+# Rôle : argument épistémique « ce capteur est-il digne de confiance pour cet
+# essai ? », sur les valeurs BRUTES. EEG : croyance apprise sur la tâche
+# artefact, ou invraisemblance (> 30 % de canaux > 350 µV crête-à-crête, ou
+# > 25 % de canaux plats) ; ECG : rythme non mesuré ou hors 35-200 bpm ; GSR :
+# absent, plat (écart-type < 1e-3 µS) ou hors 0,05-100 µS ; respiration :
+# absente ou plate. Seuils de plausibilité physique, pas ajustés aux labels.
+def sensor_reliability(raw: dict, belief: str | None) -> dict[str, bool]:
+    def val(key):
+        x = float(raw.get(key, np.nan))
+        return x if np.isfinite(x) else None
+    bad, flat = val("eeg_bad_channel_fraction"), val("eeg_flat_channel_fraction")
+    bpm, gsd, gmed, rsd = val("ecg_bpm"), val("gsr_std_us"), val("gsr_median_us"), val("resp_std")
+    return {"eeg": belief is None and bad is not None and flat is not None and bad <= .30 and flat <= .25,
+            "ecg": bpm is not None and 35 <= bpm <= 200,
+            "gsr": gsd is not None and gmed is not None and gsd >= 1e-3 and .05 <= gmed <= 100,
+            "resp": rsd is not None and rsd > 1e-6}
+
+
+# Rôle : arbitrage par QUORUM (idée HABS v8.4) écrit comme graphe NOESIS.
+# Méthode : chaque capteur vote pour la classe de son expert ; le vote d'un
+# capteur non fiable est sapé. Si au moins max(2, ⌈75 %⌉) des capteurs fiables
+# s'accordent, leurs votes reçoivent priorité sur les autres (méta-attaques) ;
+# sinon tous les votes sont sapés (« quorum non atteint ») : abstention.
+# Score HIGH (lecture hors NOESIS) : moyenne des P(high) des capteurs fiables.
+def modal_quorum(votes: dict, reliable: dict) -> dict:
+    voters = [(m, v[0]) for m, v in votes.items()]
+    trusted = [(m, c) for m, c in voters if reliable[m]]
+    need = max(2, int(np.ceil(.75 * len(trusted))))
+    counts = Counter(c for _, c in trusted)
+    winner = next((c for c, n in counts.items() if n >= need), None)
+    kb = {"rules": [{"id": f"{m}:{c}", "conclusion": c, "conditions": [], "quality": {}} for m, c in voters],
+          "priorities": [{"id": f"Q_{a}_OVER_{b}", "stronger": f"{a}:{ca}", "weaker": f"{b}:{cb}",
+                          "conditions": []} for a, ca in trusted for b, cb in voters
+                         if winner is not None and ca == winner and cb != winner]}
+    sapped = {f"{m}:{c}" for m, c in voters if not reliable[m] or winner is None}
+    verdict = reason_with_rules(kb, {}, sapped=sapped)
+    p_high = [votes[m][2] for m, _ in trusted if np.isfinite(votes[m][2])]
+    verdict["score_high"] = float(np.mean(p_high)) if p_high else .5
+    verdict["quorum"] = {"trusted": len(trusted), "needed": need, "winner": winner}
+    return verdict
+
+
+# Rôle : ligne de « votes » pour apprendre l'ordre de confiance entre capteurs
+# avec le même learner U2 / Bradley-Terry (article §7.2) : une pseudo-règle par
+# (capteur, classe), applicable si ce capteur est fiable et vote cette classe.
+def vote_row(votes: dict, reliable: dict, classes: list[str], label: str | None = None) -> dict:
+    row = {f"vote_{m}_{c}": float(reliable[m] and votes[m][0] == c) for m in votes for c in classes}
+    return {**row, "label": label}
+
+
+def vote_knowledge(classes: list[str]) -> dict:
+    return {"rules": [{"id": f"vote_{m}_{c}", "conclusion": c, "quality": {"weight": 1.0},
+                       "conditions": [{"field": f"vote_{m}_{c}", "op": "gt", "value": .5}]}
+                      for m in MODALITY_FEATURES for c in classes], "priorities": []}
+
+
 # Rôle : entraîner TOUS les modèles sur le train puis décider chaque essai test.
 # Méthode : ridge EEG seul et multimodal (alpha par validation croisée),
 # règles + exceptions brutes (port fidèle du lab) et mêmes règles filtrées par
@@ -1583,8 +1691,13 @@ def normalize_by_participant(rows: list[dict], reference: list[dict] | None = No
 # Variantes ajoutées sur la base stable : stable_epistemic (sape par les
 # croyances apprises sur la tâche artefact), stable_u2 (priorités apprises à
 # travers le point fixe, article §7.2) et stable_bt (référence Bradley-Terry).
+# Multimodal : un expert ridge par capteur (et ablations leave-one-out), puis
+# arbitrage NOESIS modal_quorum (v8.4) et modal_u2 / modal_bt (ordre de
+# confiance entre capteurs appris sur les prédictions HORS-PLI du train).
 def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
-                    verbose: bool = True, epistemic_kb: dict | None = None) -> dict:
+                    verbose: bool = True, epistemic_kb: dict | None = None,
+                    raw_train: list[dict] | None = None, raw_test: list[dict] | None = None,
+                    beliefs_train: list | None = None, beliefs_test: list | None = None) -> dict:
     cv = cross_validate(train, verbose)
     alpha = cv["selected_alpha"]
     kb = {"raw": learn_rules(train, RULE_FEATURES, "label", lines),
@@ -1595,8 +1708,27 @@ def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
             print(f"[REGLES {name}] {len(k['rules'])} règles et {len(k['priorities'])} "
                   f"exceptions retenues sur {k['dataset']['candidate_rules']} candidates ; "
                   f"{k['dataset']['stability_rejects']} rejetées pour instabilité inter-sujets")
+    labels_tr = [r["label"] for r in train]
+    models = {name: ridge_arrays(feature_matrix(train, cols), labels_tr,
+                                 feature_matrix(test, cols), alpha[name])
+              for name, cols in MODEL_SETS.items()}
     ruled = {name: [reason_with_rules(k, r) for r in test] for name, k in kb.items()}
-    beliefs = [epistemic_belief(epistemic_kb, r) for r in test]
+    beliefs = (beliefs_test if beliefs_test is not None
+               else [epistemic_belief(epistemic_kb, r) for r in test])
+    raw_train, raw_test = raw_train or train, raw_test or test
+    beliefs_train = beliefs_train if beliefs_train is not None else [None] * len(train)
+    classes = sorted(set(labels_tr))
+
+    def votes_of(j):
+        out = {}
+        for m in MODALITY_FEATURES:
+            scores, labels = models[m]
+            out[m] = (labels[int(np.argmax(scores[j]))], float(scores[j].max()),
+                      float(scores[j][labels.index("high")]) if "high" in labels else float("nan"))
+        return out
+    rel_test = [sensor_reliability(r, b) for r, b in zip(raw_test, beliefs)]
+    test_votes = [votes_of(j) for j in range(len(test))]
+    ruled["modal_quorum"] = [modal_quorum(v, rel) for v, rel in zip(test_votes, rel_test)]
     if EPISTEMIC:
         ruled["stable_epistemic"] = [reason_with_rules(kb["stable"], r, b)
                                      for r, b in zip(test, beliefs)]
@@ -1613,10 +1745,28 @@ def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
                   f"{learned.get('loss_initial')} -> {learned.get('loss_final')} ; exact "
                   f"{learned.get('train_exact_match')} ; corrélation de rang U2/BT "
                   f"{learned.get('u2_vs_bt_rank_correlation')}")
-    return {"cv": cv, "kb": kb, "learned": learned, "beliefs": beliefs,
-            "eeg": ridge_scores(train, test, EEG_FEATURES, alpha["eeg_only"]),
-            "multi": ridge_scores(train, test, ALL_FEATURES, alpha["multimodal"]),
-            "ruled": ruled}
+    modal_learned = None
+    if LEARN_PRIORITIES:
+        # Ordre de confiance entre capteurs : appris sur les votes HORS-PLI du
+        # train (validation croisée par participant), jamais sur le test.
+        oof = cv["_oof"]
+        rel_train = [sensor_reliability(r, b) for r, b in zip(raw_train, beliefs_train)]
+        train_votes = [vote_row({m: oof[m][i] for m in MODALITY_FEATURES}, rel_train[i],
+                                classes, labels_tr[i]) for i in range(len(train))]
+        vkb = vote_knowledge(classes)
+        modal_learned = train_priorities(vkb, train_votes)
+        decided = [decide_with_priorities(vkb, modal_learned, vote_row(v, rel, classes))
+                   for v, rel in zip(test_votes, rel_test)]
+        ruled["modal_u2"] = [d["u2"] for d in decided]
+        ruled["modal_bt"] = [d["bt"] for d in decided]
+        if verbose:
+            print(f"[CAPTEURS U2] {modal_learned['conflict_cases']} désaccords entre capteurs ; "
+                  f"exact {modal_learned.get('train_exact_match')} ; corrélation U2/BT "
+                  f"{modal_learned.get('u2_vs_bt_rank_correlation')} ; fiabilité test "
+                  f"{ {m: round(float(np.mean([r[m] for r in rel_test])), 3) for m in MODALITY_FEATURES} }")
+    return {"cv": cv, "kb": kb, "learned": learned, "modal_learned": modal_learned,
+            "beliefs": beliefs, "reliability": rel_test, "models": models,
+            "eeg": models["eeg"], "multi": models["multi"], "ruled": ruled}
 
 
 # Rôle : extraire, pour UN pli, les sorties par essai et les métriques par sujet.
@@ -1630,12 +1780,12 @@ def fold_outputs(fit: dict, train: list[dict], test: list[dict],
                  raw_test: list[dict]) -> dict:
     out = {"y": [r["label"] for r in test],
            "majority": [Counter(r["label"] for r in train).most_common(1)[0][0]] * len(test)}
-    for name in ("eeg", "multi"):
-        scores, labels = fit[name]
+    for name, (scores, labels) in fit["models"].items():   # eeg, multi, capteurs, ablations
         out[name] = [labels[i] for i in np.argmax(scores, axis=1)]
     for name, ruled in fit["ruled"].items():
         out[f"rules_{name}"] = [d["decision"] for d in ruled]
         out[f"status_{name}"] = [d["status"] for d in ruled]
+    out["reliability"] = fit["reliability"]
     multi, multi_labels = fit["multi"]
     threshold = fit["cv"]["quality_gate_threshold"]["threshold"]
     out["gate_decisions"] = [reason_prediction(multi[j], multi_labels, raw_test[j], threshold)
@@ -1655,7 +1805,7 @@ def fold_outputs(fit: dict, train: list[dict], test: list[dict],
         p_train = float(np.mean([np.mean([r["label"] == "high" for r in train
                                           if r["participant"] == p]) for p in people]))
         prior = float(np.mean([r["label"] == "high" for r in train]))
-        scores = {name: fit[name][0][:, fit[name][1].index("high")] for name in ("eeg", "multi")}
+        scores = {name: s[:, labels.index("high")] for name, (s, labels) in fit["models"].items()}
         # U2 et BT fournissent leur propre score HIGH ; les autres variantes
         # passent par la lecture empirique v27 des règles restées IN.
         scores.update({f"rules_{name}": np.asarray([d["score_high"] if "score_high" in d
@@ -1676,7 +1826,7 @@ def summarize(outs: list[dict]) -> tuple[dict, dict]:
         return [v for o in outs for v in o[key]]
     y = cat("y")
     headline = {"accuracy_majority": accuracy(cat("majority"), y)}
-    for name in ("eeg", "multi"):
+    for name in MODEL_SETS:
         headline[f"accuracy_{name}"] = accuracy(cat(name), y)
     variants = [k[len("status_"):] for k in outs[0] if k.startswith("status_")]
     for name in variants:
@@ -1697,6 +1847,9 @@ def summarize(outs: list[dict]) -> tuple[dict, dict]:
             round(float(np.mean(hits)), 4) if hits else None)
     beliefs = cat("beliefs")
     headline["epistemic_flagged_fraction"] = round(float(np.mean([b is not None for b in beliefs])), 4)
+    reliability = cat("reliability")
+    for m in MODALITY_FEATURES:     # préfixe epistemic_ : hors test par permutation
+        headline[f"epistemic_reliable_{m}"] = round(float(np.mean([r[m] for r in reliability])), 4)
     subjects = {}
     if BINARY:
         for o in outs:
@@ -1754,15 +1907,20 @@ def evaluate_splits(scaled: list[dict], splits: list, raw: list[dict],
             print(f"[PLI {k + 1}/{len(splits)}] test = "
                   f"{sorted(set(r['participant'] for r in test))}", flush=True)
         if k not in cache:
-            cache[k] = (learn_epistemic(artefacts, {r["participant"] for r in train})
-                        if EPISTEMIC and artefacts else (None, {"status": "NO_ARTEFACT_DATA"}))
+            epi = (learn_epistemic(artefacts, {r["participant"] for r in train})
+                   if EPISTEMIC and artefacts else (None, {"status": "NO_ARTEFACT_DATA"}))
+            # Croyances épistémiques des essais train/test : indépendantes du
+            # label, calculées une fois par pli et réutilisées par les permutations.
+            cache[k] = (*epi, [epistemic_belief(epi[0], r) for r in train],
+                        [epistemic_belief(epi[0], r) for r in test])
             if verbose:
                 print(f"[EPISTEMIQUE] {cache[k][1]}")
+        raw_test = [raw[i] for i in ids_test]
         fit = fit_and_predict(train, test, [int(i) + 2 for i in ids_train], verbose,
-                              epistemic_kb=cache[k][0])
-        fit["epistemic"] = cache[k]
-        results.append((fit, train, test,
-                        fold_outputs(fit, train, test, [raw[i] for i in ids_test])))
+                              epistemic_kb=cache[k][0], raw_train=[raw[i] for i in ids_train],
+                              raw_test=raw_test, beliefs_train=cache[k][2], beliefs_test=cache[k][3])
+        fit["epistemic"] = cache[k][:2]
+        results.append((fit, train, test, fold_outputs(fit, train, test, raw_test)))
     return results
 
 
@@ -1871,15 +2029,24 @@ def supervised_experiment(rows: list[dict], scaled: list[dict],
             "epistemic": fit["epistemic"][1],
             "epistemic_beliefs_on_test": dict(Counter(str(b) for b in fit["beliefs"])),
             **({"learned_priorities": {
-                **{k: v for k, v in fit["learned"].items() if k not in ("theta", "bt_theta")},
+                **{k: v for k, v in fit["learned"].items() if k not in ("theta", "bt_theta") and not k.startswith("_")},
                 "theta_by_rule": {r["id"]: round(float(t), 4) for r, t in
                                   zip(fit["kb"]["stable"]["rules"], fit["learned"]["theta"])},
                 "bt_utility_by_rule": {r["id"]: round(float(t), 4) for r, t in
                                        zip(fit["kb"]["stable"]["rules"], fit["learned"]["bt_theta"])}}}
                if fit["learned"] else {}),
             **({"p_train": out["p_train"]} if BINARY else {}),
+            **({"sensor_trust_order": {
+                "u2_theta": {r["id"]: round(float(t), 4) for r, t in
+                             zip(vote_knowledge(sorted(set(r["label"] for r in train)))["rules"],
+                                 fit["modal_learned"]["theta"])},
+                "bt_utility": {r["id"]: round(float(t), 4) for r, t in
+                               zip(vote_knowledge(sorted(set(r["label"] for r in train)))["rules"],
+                                   fit["modal_learned"]["bt_theta"])},
+                **{k: v for k, v in fit["modal_learned"].items() if k not in ("theta", "bt_theta") and not k.startswith("_")}}}
+               if fit["modal_learned"] else {}),
             "quality_gate_threshold": fit["cv"]["quality_gate_threshold"],
-            "cross_validation": fit["cv"]})
+            "cross_validation": {k: v for k, v in fit["cv"].items() if not k.startswith("_")}})
     metrics = {
         "status": "EVALUATED_ON_HELD_OUT_PARTICIPANTS",
         "target": TARGET,
@@ -2300,10 +2467,25 @@ def self_test() -> None:
             "sans bouger la tete, deplacer les yeux de haut en bas", "tourner la tete de gauche a droite.",
             "serrer la machoire", "deglutir a repetition")] == ["rest", "ocular", "ocular", "head",
                                                                "muscle", "muscle"]
+    # Multimodal : quorum de capteurs fiables, abstention sans quorum, sape d'un
+    # capteur plat (GSR débranché) qui ne compte plus dans le quorum.
+    good = {"eeg_bad_channel_fraction": 0.0, "eeg_flat_channel_fraction": 0.0, "ecg_bpm": 70.0,
+            "gsr_std_us": .03, "gsr_median_us": 2.0, "resp_std": 900.0}
+    assert all(sensor_reliability(good, None).values())
+    assert not sensor_reliability(dict(good, gsr_std_us=0.0), None)["gsr"]
+    assert not sensor_reliability(good, "head")["eeg"]
+    vote = lambda e, c, g, r: {"eeg": (e, .6, .6), "ecg": (c, .6, .6), "gsr": (g, .6, .6), "resp": (r, .6, .6)}
+    allok = {m: True for m in MODALITY_FEATURES}
+    assert modal_quorum(vote("high", "high", "high", "low"), allok)["decision"] == "high"
+    assert modal_quorum(vote("high", "high", "low", "low"), allok)["status"] == "UNDECIDED"
+    no_gsr = dict(allok, gsr=False)
+    q = modal_quorum(vote("high", "high", "low", "high"), no_gsr)
+    assert q["decision"] == "high" and q["undermined_rules"] == ["gsr:low"], q
     print("SELF-TEST OK : EEG spectral, NOESIS point fixe/méta-attaque, "
           "hold-out participant, refus qualité, unité GSR, règles + exceptions, "
           "normalisation robuste, stabilité inter-sujets, AUC et lecture v27, plis, "
-          "gradient U2 = différences finies, priorités composées, sape épistémique.")
+          "gradient U2 = différences finies, priorités composées, sape épistémique, "
+          "quorum de capteurs.")
 
 
 # Rôle : autoriser le test Python direct sans contourner l'interface HABS.
