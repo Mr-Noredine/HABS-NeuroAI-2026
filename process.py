@@ -51,6 +51,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import multiprocessing
 import os
 import re
 import time
@@ -149,6 +150,9 @@ PERMUTATIONS = max(0, int(os.getenv("HABS_PERMUTATIONS", "200")))
 # sont écrits qu'à la fin ; au-delà de 45 min, on arrête les permutations.
 START = time.monotonic()
 TIME_BUDGET_S = float(os.getenv("HABS_TIME_BUDGET_S", "2700"))
+# Processus parallèles pour les permutations (0 = automatique : cœurs alloués
+# moins un, au plus 8, et au plus un par 500 Mo de mémoire disponible).
+WORKERS = max(0, int(os.getenv("HABS_WORKERS", "0")))
 # Validation croisée par participant en K plis (chaque sujet testé une fois) ;
 # 0 ou 1 = un seul découpage (HABS_TEST_PARTICIPANTS ou 25 % aléatoires).
 FOLDS = int(os.getenv("HABS_FOLDS", "4"))
@@ -740,6 +744,16 @@ def ridge_scores(train_rows: list[dict], test_rows: list[dict],
 # experts par capteur réutilisent une seule matrice par jeu de features.
 def ridge_arrays(xtr: np.ndarray, labels_tr: list[str], xte: np.ndarray,
                  alpha: float = 8.0) -> tuple[np.ndarray, list[str]]:
+    ztr, zte = ridge_prepare(xtr, xte)
+    labels = sorted(set(labels_tr))
+    return ridge_solve(ztr.T @ ridge_targets(labels_tr, labels), ridge_gram(ztr, alpha), zte), labels
+
+
+# Partie du ridge INDÉPENDANTE des labels : imputation par la médiane du
+# train, standardisation, écrêtage à ±5, colonne d'intercept. Chaque colonne
+# est traitée seule : préparer une matrice puis en extraire des colonnes
+# donne les mêmes valeurs que préparer directement ces colonnes.
+def ridge_prepare(xtr: np.ndarray, xte: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     count = np.sum(np.isfinite(xtr), axis=0)
     # Pas de RuntimeWarning pour les colonnes totalement manquantes.
     median = np.asarray([np.median(xtr[np.isfinite(xtr[:, j]), j]) if count[j] else 0
@@ -751,20 +765,30 @@ def ridge_arrays(xtr: np.ndarray, labels_tr: list[str], xte: np.ndarray,
     sd = np.where(sd > 1e-8, sd, 1.0)
     xtr = np.clip((xtr - mu) / sd, -5, 5)
     xte = np.clip((xte - mu) / sd, -5, 5)
-    xtr = np.column_stack([np.ones(len(xtr)), xtr])
-    xte = np.column_stack([np.ones(len(xte)), xte])
-    labels = sorted(set(labels_tr))
-    y = (np.asarray(labels_tr, dtype=object)[:, None] == np.asarray(labels, dtype=object)[None, :]
-         ).astype(float)
-    # Ridge, intercept non pénalisé ; alpha choisi par validation croisée.
-    reg = np.eye(xtr.shape[1]) * alpha
+    return (np.column_stack([np.ones(len(xtr)), xtr]),
+            np.column_stack([np.ones(len(xte)), xte]))
+
+
+# Ridge, intercept non pénalisé ; alpha choisi par validation croisée.
+def ridge_gram(ztr: np.ndarray, alpha: float) -> np.ndarray:
+    reg = np.eye(ztr.shape[1]) * alpha
     reg[0, 0] = 0.0
-    w = np.linalg.solve(xtr.T @ xtr + reg, xtr.T @ y)
-    scores = (xte @ w)
+    return ztr.T @ ztr + reg
+
+
+def ridge_targets(labels_tr: list[str], labels: list[str]) -> np.ndarray:
+    return (np.asarray(labels_tr, dtype=object)[:, None] == np.asarray(labels, dtype=object)[None, :]
+            ).astype(float)
+
+
+# Partie qui DÉPEND des labels : xty = Zᵀ·Y (une colonne par classe), puis
+# résolution du système et softmax des scores de test.
+def ridge_solve(xty: np.ndarray, gram: np.ndarray, zte: np.ndarray) -> np.ndarray:
+    scores = zte @ np.linalg.solve(gram, xty)
     scores -= scores.max(axis=1, keepdims=True)
     scores = np.exp(np.clip(scores, -50, 0))
     scores /= scores.sum(axis=1, keepdims=True)
-    return scores, labels
+    return scores
 
 
 # ---------------------------------------------------------------------------
@@ -882,6 +906,48 @@ def logit(p: float) -> float:
     return float(np.log(p / (1 - p)))
 
 
+# Rôle : énumérer, dans l'ordre exact du lab (taille 1, puis 2 en ordre
+# lexicographique), les conjonctions dont au moins une classe atteint la
+# précision minimale ; les autres ne produisent aucune candidate.
+# Méthode : supports et comptes par classe de TOUTES les paires d'un coup par
+# produit matriciel (P·Pᵀ et P·diag(y = k)·Pᵀ) au lieu d'une boucle sur ~20 000
+# conjonctions. Le préfiltre est relâché de 1e-9 (sur-ensemble garanti), puis
+# masque, support et comptes de chaque conjonction gardée sont recalculés
+# EXACTEMENT comme avant : les candidates sont identiques. Taille >= 3 : boucle.
+def _passing_combos(predicates: list[tuple], masks: list[np.ndarray], y_idx: np.ndarray,
+                    n_classes: int, min_support: int, min_precision: float):
+    if not predicates:
+        return
+    p = np.asarray(masks, float)                        # (prédicats, lignes)
+    y = np.eye(n_classes)[y_idx]                        # (lignes, classes)
+    fields = np.asarray([f for f, _, _ in predicates], dtype=object)
+    loose = min_precision - 1e-9
+    for size in range(1, RULE_MAX_CONDITIONS + 1):
+        if size == 1:
+            support, counts = p.sum(axis=1), p @ y
+            keep = (support >= min_support) & (
+                counts / np.maximum(support, 1)[:, None] >= loose).any(axis=1)
+            combos = [(int(a),) for a in np.flatnonzero(keep)]
+        elif size == 2:
+            support = p @ p.T
+            counts = np.stack([(p * y[:, k]) @ p.T for k in range(n_classes)], axis=-1)
+            keep = (np.triu(np.ones(support.shape, bool), 1) & (fields[:, None] != fields[None, :])
+                    & (support >= min_support)
+                    & (counts / np.maximum(support, 1)[..., None] >= loose).any(axis=-1))
+            combos = [(int(a), int(b)) for a, b in zip(*np.nonzero(keep))]
+        else:
+            combos = [c for c in itertools.combinations(range(len(predicates)), size)
+                      if len({predicates[i][0] for i in c}) == size]
+        for combo in combos:
+            matched = np.logical_and.reduce([masks[i] for i in combo])
+            n_match = int(matched.sum())
+            if n_match < min_support:
+                continue
+            exact = np.bincount(y_idx[matched], minlength=n_classes)
+            if (exact / n_match >= min_precision).any():
+                yield combo, matched, n_match, exact
+
+
 # Rôle : apprendre des règles conjonctives transparentes ET leurs exceptions.
 # Méthode : on énumère les conjonctions de 1 à max_conditions prédicats sur
 # des colonnes distinctes ; une règle "conditions -> classe" est candidate si
@@ -924,55 +990,48 @@ def learn_rules(rows: list[dict], features: list[str], target: str,
         masks = [table[:, column[f]] <= t if op == "lte" else table[:, column[f]] > t
                  for f, op, t in predicates]
     candidates = []
-    for size in range(1, RULE_MAX_CONDITIONS + 1):
-        for combo in itertools.combinations(range(len(predicates)), size):
-            if len({predicates[i][0] for i in combo}) != size:
-                continue
-            matched = np.logical_and.reduce([masks[i] for i in combo])
-            support = int(matched.sum())
-            if support < min_support:
-                continue
-            counts = np.bincount(y_idx[matched], minlength=len(classes))
-            for k in np.flatnonzero(counts / support >= min_precision):
-                positives = matched & (y_idx == k)
-                stability = None
-                if subjects is not None:
-                    sup_s = np.bincount(s_idx[matched], minlength=n_s)
-                    pos_s = np.bincount(s_idx[positives], minlength=n_s)
-                    hit = sup_s > 0
-                    better = pos_s[hit] / sup_s[hit] > s_prior[hit, k]
-                    loo_sup = support - sup_s          # sans chaque sujet du train
-                    loo_ok = (loo_sup >= min_support) & (
-                        counts[k] - pos_s >= min_precision * loo_sup)
-                    stability = {"affected_subjects": int(hit.sum()), "required_subjects": need,
-                                 "improving_subjects": int(better.sum()),
-                                 "improving_fraction": round(float(better.mean()), 4),
-                                 "jackknife_valid_fraction": round(float(loo_ok.mean()), 4)}
-                    if not (hit.sum() >= need
-                            and better.sum() >= min(STABILITY["min_improving_subjects"], n_s)
-                            and better.mean() >= STABILITY["min_improving_fraction"]
-                            and loo_ok.mean() >= STABILITY["min_jackknife_fraction"]):
-                        rejects += 1
-                        continue
-                precision = float(counts[k] / support)
-                weight = np.clip(max(0.0, logit(precision) - logit(prior[k]))
-                                 * np.sqrt(support / len(y)), .05, 3.0)
-                conditions = [{"field": predicates[i][0], "op": predicates[i][1],
-                               "value": predicates[i][2]} for i in combo]
-                signature = repr((classes[k], sorted((c["field"], c["op"], repr(c["value"]))
-                                                     for c in conditions)))
-                candidates.append({
-                    "id": "R_" + hashlib.sha1(signature.encode()).hexdigest()[:10],
-                    "conditions": conditions, "conclusion": classes[k],
-                    "source": {"type": "labeled_features (cf. dataset.feature_table)",
-                               "target_column": target,
-                               "supporting_rows": [line_numbers[i] for i in np.flatnonzero(positives)],
-                               "matched_rows": [line_numbers[i] for i in np.flatnonzero(matched)]},
-                    "quality": {"support": support, "positive_support": int(counts[k]),
-                                "empirical_precision": round(precision, 6),
-                                "weight": round(float(weight), 6)},
-                    **({"subject_stability": stability} if stability else {}),
-                    "_matched": matched})
+    for combo, matched, support, counts in _passing_combos(predicates, masks, y_idx, len(classes),
+                                                           min_support, min_precision):
+        for k in np.flatnonzero(counts / support >= min_precision):
+            positives = matched & (y_idx == k)
+            stability = None
+            if subjects is not None:
+                sup_s = np.bincount(s_idx[matched], minlength=n_s)
+                pos_s = np.bincount(s_idx[positives], minlength=n_s)
+                hit = sup_s > 0
+                better = pos_s[hit] / sup_s[hit] > s_prior[hit, k]
+                loo_sup = support - sup_s          # sans chaque sujet du train
+                loo_ok = (loo_sup >= min_support) & (
+                    counts[k] - pos_s >= min_precision * loo_sup)
+                stability = {"affected_subjects": int(hit.sum()), "required_subjects": need,
+                             "improving_subjects": int(better.sum()),
+                             "improving_fraction": round(float(better.mean()), 4),
+                             "jackknife_valid_fraction": round(float(loo_ok.mean()), 4)}
+                if not (hit.sum() >= need
+                        and better.sum() >= min(STABILITY["min_improving_subjects"], n_s)
+                        and better.mean() >= STABILITY["min_improving_fraction"]
+                        and loo_ok.mean() >= STABILITY["min_jackknife_fraction"]):
+                    rejects += 1
+                    continue
+            precision = float(counts[k] / support)
+            weight = np.clip(max(0.0, logit(precision) - logit(prior[k]))
+                             * np.sqrt(support / len(y)), .05, 3.0)
+            conditions = [{"field": predicates[i][0], "op": predicates[i][1],
+                           "value": predicates[i][2]} for i in combo]
+            signature = repr((classes[k], sorted((c["field"], c["op"], repr(c["value"]))
+                                                 for c in conditions)))
+            candidates.append({
+                "id": "R_" + hashlib.sha1(signature.encode()).hexdigest()[:10],
+                "conditions": conditions, "conclusion": classes[k],
+                "source": {"type": "labeled_features (cf. dataset.feature_table)",
+                           "target_column": target,
+                           "supporting_rows": [line_numbers[i] for i in np.flatnonzero(positives)],
+                           "matched_rows": [line_numbers[i] for i in np.flatnonzero(matched)]},
+                "quality": {"support": support, "positive_support": int(counts[k]),
+                            "empirical_precision": round(precision, 6),
+                            "weight": round(float(weight), 6)},
+                **({"subject_stability": stability} if stability else {}),
+                "_matched": matched})
     retained = []
     for conclusion in classes:
         group = [r for r in candidates if r["conclusion"] == conclusion]
@@ -1143,9 +1202,10 @@ def _pack(cases: list, conclusions: list[str]) -> dict:
 
 def _exclusive_prod(x: np.ndarray) -> np.ndarray:
     """Produit sur l'axe 1 de tous les éléments sauf celui de la position."""
-    ones = np.ones_like(x[:, :1])
-    before = np.cumprod(np.concatenate([ones, x[:, :-1]], axis=1), axis=1)
-    after = np.cumprod(np.concatenate([ones, x[:, :0:-1]], axis=1), axis=1)[:, ::-1]
+    before = np.ones_like(x)
+    np.cumprod(x[:, :-1], axis=1, out=before[:, 1:])
+    after = np.ones_like(x)
+    after[:, :-1] = np.cumprod(x[:, :0:-1], axis=1)[:, ::-1]
     return before * after
 
 
@@ -1162,15 +1222,20 @@ def _u2_loss_grad(theta: np.ndarray, rho: float, pack: dict, steps: int,
     th = theta[pack["R"]]
     W = 1 / (1 + np.exp(-beta * (th[:, :, None] - th[:, None, :])))
     A, M, T = pack["A"], pack["M"], pack["T"]
+    # W nul hors des attaques : eff = 0 et dis = 1 exactement là, comme le
+    # np.where d'origine ; les valeurs du passage avant sont gardées pour le
+    # passage arrière au lieu d'être recalculées (mêmes nombres, au bit près).
+    Af = A.astype(float)
+    Wa = W * Af
     I = np.zeros(M.shape)
     O = np.zeros(M.shape)
     history = []
     for _ in range(steps):
-        history.append((I, O))
-        eff = np.where(A, I[:, :, None] * W, 0.0)
-        dis = np.where(A, 1 - (1 - O[:, :, None]) * W, 1.0)
+        not_eff = 1 - I[:, :, None] * Wa
+        dis = 1 - (1 - O[:, :, None]) * Wa
+        history.append((I, O, not_eff, dis))
         I = (1 - damping) * I + damping * dis.prod(axis=1)
-        O = (1 - damping) * O + damping * (1 - (1 - eff).prod(axis=1))
+        O = (1 - damping) * O + damping * (1 - not_eff.prod(axis=1))
     Mw = M * pack.get("w", np.ones(len(M)))[:, None]          # poids des cas regroupés
     n = 2 * Mw.sum()
     loss = float((((I - T) ** 2 + (O - (1 - T)) ** 2) * Mw).sum() / n)
@@ -1178,11 +1243,9 @@ def _u2_loss_grad(theta: np.ndarray, rho: float, pack: dict, steps: int,
         return loss, I, O
     gI, gO = 2 * (I - T) * Mw / n, 2 * (O - (1 - T)) * Mw / n
     gW = np.zeros(W.shape)
-    for I_t, O_t in reversed(history):
-        eff = np.where(A, I_t[:, :, None] * W, 0.0)
-        dis = np.where(A, 1 - (1 - O_t[:, :, None]) * W, 1.0)
-        gdis = damping * gI[:, None, :] * _exclusive_prod(dis) * A
-        geff = damping * gO[:, None, :] * _exclusive_prod(1 - eff) * A
+    for I_t, O_t, not_eff, dis in reversed(history):
+        gdis = damping * gI[:, None, :] * _exclusive_prod(dis) * Af
+        geff = damping * gO[:, None, :] * _exclusive_prod(not_eff) * Af
         gI = (1 - damping) * gI + (geff * W).sum(axis=2)
         gO = (1 - damping) * gO + (gdis * W).sum(axis=2)
         gW += geff * I_t[:, :, None] - gdis * (1 - O_t[:, :, None])
@@ -1548,29 +1611,52 @@ def rule_score(ruled: dict, prior_high: float) -> float:
 # ablations) a son alpha. Les prédictions HORS-PLI de l'alpha retenu sont
 # gardées (clé "_oof", non écrite dans metrics.json) : elles fixent le seuil de
 # la porte qualité et entraînent l'arbitrage entre capteurs sans optimisme.
-def cross_validate(train: list[dict], verbose: bool = True) -> dict:
+# cache : dictionnaire propre à UN pli externe (mêmes essais, mêmes features ;
+# seuls les labels changent d'une permutation à l'autre). Il garde ce qui ne
+# dépend pas des labels : matrices préparées de chaque sous-pli et matrices
+# de Gram de chaque (jeu de features, alpha). Ne reste à refaire que Zᵀ·Y et
+# la résolution des petits systèmes, d'où les permutations bien plus rapides.
+def cross_validate(train: list[dict], verbose: bool = True, cache: dict | None = None) -> dict:
     labels_all = [r["label"] for r in train]
     people = np.asarray([r["participant"] for r in train])
-    X = {name: feature_matrix(train, cols) for name, cols in MODEL_SETS.items()}
+    prep = (cache or {}).get("cv")
+    if prep is None or not np.array_equal(prep["people"], people):
+        union = list(dict.fromkeys(c for cols in MODEL_SETS.values() for c in cols))
+        pos = {c: j + 1 for j, c in enumerate(union)}          # 0 = intercept
+        cols = {name: [0] + [pos[c] for c in feats] for name, feats in MODEL_SETS.items()}
+        x = feature_matrix(train, union)
+        prep = {"people": people, "persons": []}
+        for person in sorted(set(people)):
+            fit, val = np.flatnonzero(people != person), np.flatnonzero(people == person)
+            zfit, zval = ridge_prepare(x[fit], x[val])
+            prep["persons"].append({
+                "person": person, "fit": fit, "val": val, "zfit": zfit,
+                "sets": {name: (c, zval[:, c], {a: ridge_gram(zfit[:, c], a) for a in RIDGE_ALPHAS})
+                         for name, c in cols.items()}})
+        if cache is not None:
+            cache["cv"] = prep
     folds = []
     oof = {name: {a: [None] * len(train) for a in RIDGE_ALPHAS} for name in MODEL_SETS}
-    for person in sorted(set(people)):
-        fit, val = np.flatnonzero(people != person), np.flatnonzero(people == person)
+    for sub in prep["persons"]:
+        person, fit, val = sub["person"], sub["fit"], sub["val"]
         truth = [labels_all[i] for i in val]
         fit_labels = [labels_all[i] for i in fit]
         majority = Counter(fit_labels).most_common(1)[0][0]
         fold = {"held_out": person, "fit_trials": len(fit), "val_trials": len(val),
                 "majority_baseline": accuracy([majority] * len(val), truth)}
-        for name in MODEL_SETS:
+        labels = sorted(set(fit_labels))
+        xty = sub["zfit"].T @ ridge_targets(fit_labels, labels)
+        high = labels.index("high") if "high" in labels else None
+        for name, (c, zval, grams) in sub["sets"].items():
             fold[name] = {}
             for alpha in RIDGE_ALPHAS:
-                scores, labels = ridge_arrays(X[name][fit], fit_labels, X[name][val], alpha)
+                scores = ridge_solve(xty[c], grams[alpha], zval)
                 pred = [labels[i] for i in np.argmax(scores, axis=1)]
                 fold[name][str(alpha)] = accuracy(pred, truth)
+                conf = scores.max(axis=1)
+                p_high = scores[:, high] if high is not None else np.full(len(val), np.nan)
                 for j, i in enumerate(val):
-                    oof[name][alpha][i] = (pred[j], float(scores[j].max()),
-                                           float(scores[j][labels.index("high")]) if "high" in labels
-                                           else float("nan"))
+                    oof[name][alpha][i] = (pred[j], float(conf[j]), float(p_high[j]))
         folds.append(fold)
         if verbose:
             print(f"[CV] pli {person} : majorité {fold['majority_baseline']}, "
@@ -1658,16 +1744,27 @@ def modal_quorum(votes: dict, reliable: dict) -> dict:
     need = max(2, int(np.ceil(.75 * len(trusted))))
     counts = Counter(c for _, c in trusted)
     winner = next((c for c, n in counts.items() if n >= need), None)
+    key = tuple((m, c, bool(reliable[m])) for m, c in voters)
+    if key not in _QUORUM_CACHE:
+        _QUORUM_CACHE[key] = _quorum_graph(voters, trusted, winner, reliable)
+    p_high = [votes[m][2] for m, _ in trusted if np.isfinite(votes[m][2])]
+    return {**_QUORUM_CACHE[key], "score_high": float(np.mean(p_high)) if p_high else .5,
+            "quorum": {"trusted": len(trusted), "needed": need, "winner": winner}}
+
+
+# Le verdict NOESIS du quorum ne dépend que des votes (capteur, classe) et de
+# la fiabilité de chaque capteur (au plus 2^4 x 2^4 configurations) : il est
+# calculé une fois par configuration, puis réutilisé tel quel.
+_QUORUM_CACHE: dict = {}
+
+
+def _quorum_graph(voters: list, trusted: list, winner: str | None, reliable: dict) -> dict:
     kb = {"rules": [{"id": f"{m}:{c}", "conclusion": c, "conditions": [], "quality": {}} for m, c in voters],
           "priorities": [{"id": f"Q_{a}_OVER_{b}", "stronger": f"{a}:{ca}", "weaker": f"{b}:{cb}",
                           "conditions": []} for a, ca in trusted for b, cb in voters
                          if winner is not None and ca == winner and cb != winner]}
     sapped = {f"{m}:{c}" for m, c in voters if not reliable[m] or winner is None}
-    verdict = reason_with_rules(kb, {}, sapped=sapped)
-    p_high = [votes[m][2] for m, _ in trusted if np.isfinite(votes[m][2])]
-    verdict["score_high"] = float(np.mean(p_high)) if p_high else .5
-    verdict["quorum"] = {"trusted": len(trusted), "needed": need, "winner": winner}
-    return verdict
+    return reason_with_rules(kb, {}, sapped=sapped)
 
 
 # Rôle : ligne de « votes » pour apprendre l'ordre de confiance entre capteurs
@@ -1697,8 +1794,9 @@ def vote_knowledge(classes: list[str]) -> dict:
 def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
                     verbose: bool = True, epistemic_kb: dict | None = None,
                     raw_train: list[dict] | None = None, raw_test: list[dict] | None = None,
-                    beliefs_train: list | None = None, beliefs_test: list | None = None) -> dict:
-    cv = cross_validate(train, verbose)
+                    beliefs_train: list | None = None, beliefs_test: list | None = None,
+                    cache: dict | None = None) -> dict:
+    cv = cross_validate(train, verbose, cache)
     alpha = cv["selected_alpha"]
     kb = {"raw": learn_rules(train, RULE_FEATURES, "label", lines),
           "stable": learn_rules(train, RULE_FEATURES, "label", lines,
@@ -1918,7 +2016,8 @@ def evaluate_splits(scaled: list[dict], splits: list, raw: list[dict],
         raw_test = [raw[i] for i in ids_test]
         fit = fit_and_predict(train, test, [int(i) + 2 for i in ids_train], verbose,
                               epistemic_kb=cache[k][0], raw_train=[raw[i] for i in ids_train],
-                              raw_test=raw_test, beliefs_train=cache[k][2], beliefs_test=cache[k][3])
+                              raw_test=raw_test, beliefs_train=cache[k][2], beliefs_test=cache[k][3],
+                              cache=cache.setdefault(("ridge", k), {}))
         fit["epistemic"] = cache[k][:2]
         results.append((fit, train, test, fold_outputs(fit, train, test, raw_test)))
     return results
@@ -1929,6 +2028,40 @@ def evaluate_splits(scaled: list[dict], splits: list, raw: list[dict],
 # proportions de classes sont conservées), puis on refait tous les plis :
 # validation croisée, ridge, règles et raisonnement, mêmes découpages. Par
 # métrique : p = (1 + #{nul >= observé}) / (1 + B), B = réplicats définis.
+def permutation_workers() -> int:
+    if WORKERS:
+        return WORKERS
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    avail = None
+    try:
+        with open("/proc/meminfo") as f:
+            avail = next(int(line.split()[1]) / 1024 for line in f if line.startswith("MemAvailable"))
+        with open("/sys/fs/cgroup/memory.max") as f:      # limite d'un conteneur
+            limit = f.read().strip()
+        if limit != "max":
+            with open("/sys/fs/cgroup/memory.current") as f:
+                avail = min(avail, (int(limit) - int(f.read())) / 2 ** 20)
+    except (OSError, ValueError, StopIteration):
+        pass
+    by_memory = int(avail // 500) if avail is not None else 2
+    return max(1, min(cpus - 1, 8, by_memory))
+
+
+# État partagé avec les processus de permutation (hérité par fork).
+_PERM_STATE: dict = {}
+
+
+def _permutation_replicate(labels: list[str]) -> dict:
+    s = _PERM_STATE
+    rows = [dict(r, label=lab) for r, lab in zip(s["scaled"], labels)]
+    headline, _ = summarize([o for *_, o in evaluate_splits(rows, s["splits"], s["raw"],
+                                                             verbose=False, cache=s["cache"])])
+    return headline
+
+
 def permutation_test(scaled: list[dict], splits: list, observed: dict,
                      raw: list[dict], cache: dict | None = None) -> dict:
     rng = np.random.default_rng(SEED + 1)
@@ -1941,28 +2074,50 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict,
             if v is not None and not k.startswith(("coverage", "epistemic_"))
             and k != "accuracy_majority"]
     null = {k: [] for k in keys}
-    done = 0
-    for b in range(PERMUTATIONS):
-        # Arrêt sur le TEMPS écoulé, jamais sur les résultats : les réplicats
-        # restent indépendants et le p calculé sur ceux réalisés reste valide.
-        if time.monotonic() - START > TIME_BUDGET_S:
-            print(f"[PERMUTATIONS] budget de {TIME_BUDGET_S:.0f} s atteint après {b} réplicats",
-                  flush=True)
-            break
-        labels = [r["label"] for r in scaled]
+    # Tous les tirages d'abord, dans le même ordre et avec la même graine que
+    # la boucle séquentielle : le réplicat b est le même quel que soit le
+    # nombre de processus, donc les p-values aussi.
+    base = [r["label"] for r in scaled]
+    draws = []
+    for _ in range(PERMUTATIONS):
+        labels = list(base)
         for idx in groups.values():
-            for i, lab in zip(idx, rng.permutation([labels[i] for i in idx])):
+            for i, lab in zip(idx, rng.permutation([base[i] for i in idx])):
                 labels[i] = str(lab)
-        rows = [dict(r, label=lab) for r, lab in zip(scaled, labels)]
-        headline, _ = summarize([o for *_, o in evaluate_splits(rows, splits, raw, verbose=False,
-                                                                 cache=cache)])
-        for k in keys:
-            if headline.get(k) is not None:
-                null[k].append(headline[k])
-        done = b + 1
-        if (b + 1) % 10 == 0 or b + 1 == PERMUTATIONS:
-            print(f"[PERMUTATIONS] {b + 1}/{PERMUTATIONS}", flush=True)
-    return {"replicates": done, "requested_replicates": PERMUTATIONS,
+        draws.append(labels)
+    _PERM_STATE.update(scaled=scaled, splits=splits, raw=raw, cache=cache)
+    workers = min(permutation_workers(), max(1, PERMUTATIONS))
+    pool = None
+    if workers > 1:
+        try:      # fork : les caches déjà remplis sont partagés sans copie
+            pool = multiprocessing.get_context("fork").Pool(workers)
+        except (OSError, ValueError) as err:
+            print(f"[PERMUTATIONS] parallélisme indisponible ({err}) : séquentiel", flush=True)
+    print(f"[PERMUTATIONS] {PERMUTATIONS} réplicats sur {workers if pool else 1} processus",
+          flush=True)
+    results = pool.imap(_permutation_replicate, draws) if pool else map(_permutation_replicate, draws)
+    done = 0
+    try:
+        for b in range(PERMUTATIONS):
+            # Arrêt sur le TEMPS écoulé, jamais sur les résultats : les réplicats
+            # restent indépendants et le p calculé sur ceux réalisés reste valide.
+            if time.monotonic() - START > TIME_BUDGET_S:
+                print(f"[PERMUTATIONS] budget de {TIME_BUDGET_S:.0f} s atteint après {b} réplicats",
+                      flush=True)
+                break
+            headline = next(results)
+            for k in keys:
+                if headline.get(k) is not None:
+                    null[k].append(headline[k])
+            done = b + 1
+            if (b + 1) % 10 == 0 or b + 1 == PERMUTATIONS:
+                print(f"[PERMUTATIONS] {b + 1}/{PERMUTATIONS}", flush=True)
+    finally:
+        if pool:
+            pool.terminate()
+            pool.join()
+        _PERM_STATE.clear()
+    return {"replicates": done, "requested_replicates": PERMUTATIONS, "workers": workers if pool else 1,
             "scheme": "labels permutés dans chaque participant, tous les plis refaits",
             "metrics": {k: {"observed": observed[k],
                             "null_mean": round(float(np.mean(v)), 4) if v else None,
@@ -2613,11 +2768,36 @@ def self_test() -> None:
     assert not rel["gsr"] and rel["ecg"] and rel["eeg"], rel
     assert rules_on_unreliable(EXPERT_AROUSAL, rel) == {"E_gsr_rise", "E_gsr_fall"}
     assert not sensor_reliability(inject_failure(good, "ecg_lost"), None)["ecg"]
+    # Accélérations : énumération vectorisée des conjonctions = boucle d'origine
+    # (mêmes conjonctions, même ordre) ; ridge en deux temps = ridge direct.
+    g = np.random.default_rng(3)
+    tab = np.round(g.normal(size=(60, 4)), 1)
+    tab[g.random(tab.shape) < .1] = np.nan
+    yy = g.integers(0, 3, 60)
+    preds = candidate_predicates(tab, list("abcd"))
+    with np.errstate(invalid="ignore"):
+        mk = [tab[:, "abcd".index(f)] <= t if op == "lte" else tab[:, "abcd".index(f)] > t
+              for f, op, t in preds]
+    brute = []
+    for size in (1, 2):
+        for combo in itertools.combinations(range(len(preds)), size):
+            if len({preds[i][0] for i in combo}) == size:
+                hit = np.logical_and.reduce([mk[i] for i in combo])
+                if hit.sum() >= 3 and (np.bincount(yy[hit], minlength=3) / hit.sum() >= .5).any():
+                    brute.append(combo)
+    assert [c for c, *_ in _passing_combos(preds, mk, yy, 3, 3, .5)] == brute
+    xa, xb = tab[:40], tab[40:]
+    direct = ridge_arrays(xa, [str(v) for v in yy[:40]], xb, 8.0)[0]
+    za, zb = ridge_prepare(xa, xb)
+    split = ridge_solve(za[:, [0, 2, 4]].T @ ridge_targets([str(v) for v in yy[:40]], ["0", "1", "2"]),
+                        ridge_gram(za[:, [0, 2, 4]], 8.0), zb[:, [0, 2, 4]])
+    assert np.allclose(ridge_arrays(xa[:, [1, 3]], [str(v) for v in yy[:40]], xb[:, [1, 3]], 8.0)[0],
+                       split, atol=1e-12) and direct.shape == (20, 3)
     print("SELF-TEST OK : EEG spectral, NOESIS point fixe/méta-attaque, "
           "hold-out participant, refus qualité, unité GSR, règles + exceptions, "
           "normalisation robuste, stabilité inter-sujets, AUC et lecture v27, plis, "
           "gradient U2 = différences finies, priorités composées, sape épistémique, "
-          "quorum de capteurs, pannes de capteurs.")
+          "quorum de capteurs, pannes de capteurs, accélérations exactes (conjonctions, ridge en deux temps).")
 
 
 # Rôle : autoriser le test Python direct sans contourner l'interface HABS.
