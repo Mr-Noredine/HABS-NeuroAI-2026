@@ -108,6 +108,13 @@ RULE_MAX_PER_CLASS = int(os.getenv("HABS_RULE_MAX_PER_CLASS", "8"))
 STABILITY = {"min_subject_fraction": .25, "min_subject_floor": 5,
              "min_improving_subjects": 3, "min_improving_fraction": .60,
              "min_jackknife_fraction": .70}
+# Priorités entre règles apprises À TRAVERS le point fixe U2 (article NOESIS
+# v6, §7.2) + référence Bradley-Terry ; réglages du lab (priority_learning.py).
+LEARN_PRIORITIES = os.getenv("HABS_LEARN_PRIORITIES", "1") == "1"
+PRIORITY_EPOCHS = int(os.getenv("HABS_PRIORITY_EPOCHS", "200"))
+PRIORITY_STEPS, PRIORITY_DAMPING, PRIORITY_LR = 60, 0.5, 0.05
+# Arguments épistémiques appris sur la tâche artefact (repos/yeux/tête/muscle).
+EPISTEMIC = os.getenv("HABS_EPISTEMIC", "1") == "1"
 # Test par permutation (labels mélangés dans chaque participant) ; 0 = off.
 PERMUTATIONS = max(0, int(os.getenv("HABS_PERMUTATIONS", "200")))
 # Budget de temps total : les jobs GPU sont coupés à 1 h et les résultats ne
@@ -968,7 +975,12 @@ def learn_rules(rows: list[dict], features: list[str], target: str,
 # neutralisée) et ses attaques ne sont alors jamais efficaces. Résultat
 # identique au graphe complet du lab (vérifié sur 12 bases apprises, avec et
 # sans exceptions), 50 à 80 fois plus rapide : indispensable aux permutations.
-def reason_with_rules(knowledge: dict, facts: dict) -> dict:
+# contaminated : croyance épistémique apprise (« cet essai ressemble à un
+# mouvement de tête », etc.). Elle SAPE (undermining, cours de P. Moraitis,
+# Amgoud-Dimopoulos-Moraitis KR'08) chaque règle pratique applicable dont une
+# prémisse est une caractéristique EEG : attaque à sens unique, l'épistémique
+# l'emporte toujours, et aucune règle pratique ne peut attaquer la croyance.
+def reason_with_rules(knowledge: dict, facts: dict, contaminated: str | None = None) -> dict:
     applicable = {r["id"] for r in knowledge["rules"]
                   if all(condition_holds(c, facts) for c in r["conditions"])}
     rules = [r for r in knowledge["rules"] if r["id"] in applicable]
@@ -1000,6 +1012,16 @@ def reason_with_rules(knowledge: dict, facts: dict) -> dict:
             active.append(pref["id"])
         relations.append((f"meta:{pref['id']}", premise,
                           f"atk:{pref['weaker']}->{pref['stronger']}"))
+    undermined = []
+    if contaminated:
+        belief = f"epistemic:{contaminated}"
+        nodes.add(belief)
+        premises.add(belief)
+        asserted.add(belief)
+        for rule in rules:
+            if any(c["field"].startswith("eeg_") for c in rule["conditions"]):
+                relations.append((f"undermine:{rule['id']}", belief, f"arg:{rule['id']}"))
+                undermined.append(rule["id"])
     nodes, relations = closed_completion(nodes, relations, premises, asserted)
     states, iterations, reached = solve_fixed_point(nodes, relations)
     traces = [{"rule_id": r["id"], "conclusion": r["conclusion"],
@@ -1014,7 +1036,263 @@ def reason_with_rules(knowledge: dict, facts: dict) -> dict:
             "decision": accepted[0] if status == "SUPPORTED" else "ABSTAIN",
             "accepted_conclusions": accepted, "applicable_rules": traces,
             "applicable_priorities": active, "effective_priorities": effective,
+            "epistemic_belief": contaminated, "undermined_rules": undermined,
             "fixed_point_reached": reached, "fixed_point_iterations": iterations}
+
+
+# ---------------------------------------------------------------------------
+# Priorités apprises À TRAVERS le point fixe : N. Mohammedi, « Reified
+# Dual-Channel Semantics for Higher-Order Nonmonotonic Reasoning: Fixed
+# Points, Trainability, and Limits » (arXiv v6), §7.2 et Proposition 6 ;
+# port numpy de noesis_policy_agent/priority_learning.py (sans PyTorch).
+# ---------------------------------------------------------------------------
+
+# Rôle : transformer les conflits du train en cas d'apprentissage.
+# Méthode : pour chaque essai d'entraînement, règles applicables ; on garde
+# les essais où au moins deux conclusions différentes s'affrontent. Cible :
+# (I, O) = (1, 0) pour une règle qui conclut le bon label, (0, 1) sinon.
+# Les règles inapplicables sont exactement OUT quel que soit θ (leur prémisse
+# d'inapplicabilité gagne et leurs attaques ne sont jamais efficaces) : les
+# omettre ne change ni la perte ni le gradient.
+def conflict_cases(knowledge: dict, rows: list[dict]) -> list[tuple[list[int], list[float]]]:
+    rules = knowledge["rules"]
+    cases = []
+    for row in rows:
+        app = [i for i, r in enumerate(rules)
+               if all(condition_holds(c, row) for c in r["conditions"])]
+        if len({rules[i]["conclusion"] for i in app}) >= 2:
+            cases.append((app, [float(rules[i]["conclusion"] == row["label"]) for i in app]))
+    return cases
+
+
+# Rôle : empaqueter des cas de tailles différentes pour un calcul vectorisé.
+def _pack(cases: list, conclusions: list[str]) -> dict:
+    k = max(len(app) for app, _ in cases)
+    R = np.zeros((len(cases), k), int)
+    M = np.zeros((len(cases), k), bool)
+    T = np.zeros((len(cases), k))
+    for c, (app, target) in enumerate(cases):
+        R[c, :len(app)], M[c, :len(app)], T[c, :len(app)] = app, True, target
+    concl = np.asarray(conclusions, dtype=object)[R]
+    A = M[:, :, None] & M[:, None, :] & (concl[:, :, None] != concl[:, None, :])
+    return {"R": R, "M": M, "T": T, "A": A}
+
+
+def _exclusive_prod(x: np.ndarray) -> np.ndarray:
+    """Produit sur l'axe 1 de tous les éléments sauf celui de la position."""
+    ones = np.ones_like(x[:, :1])
+    before = np.cumprod(np.concatenate([ones, x[:, :-1]], axis=1), axis=1)
+    after = np.cumprod(np.concatenate([ones, x[:, :0:-1]], axis=1), axis=1)[:, ::-1]
+    return before * after
+
+
+# Rôle : dynamique U2 amortie et clampée, avec gradient exact (article §6.3, §7.2).
+# Méthode : la relation r_ij : A_i -> A_j a pour prior clampé (w_ij, 1 - w_ij),
+# w_ij = σ(β(θ_i - θ_j)) ; eff = I_s·I_r, dis = 1 - (1 - O_s)(1 - O_r)
+# = 1 - (1 - O_i) w_ij ; Acc = Π dis, Rej = 1 - Π(1 - eff) ; x <- (1-λ)x + λG(x)
+# depuis ⊥ pendant K pas. Perte : erreur quadratique sur les deux canaux des
+# règles applicables. Gradient en mode inverse écrit à la main à travers les
+# K pas déroulés (vérifié par différences finies dans --self-test).
+def _u2_loss_grad(theta: np.ndarray, rho: float, pack: dict, steps: int,
+                  damping: float, grad: bool = True):
+    beta = float(np.log1p(np.exp(rho)))
+    th = theta[pack["R"]]
+    W = 1 / (1 + np.exp(-beta * (th[:, :, None] - th[:, None, :])))
+    A, M, T = pack["A"], pack["M"], pack["T"]
+    I = np.zeros(M.shape)
+    O = np.zeros(M.shape)
+    history = []
+    for _ in range(steps):
+        history.append((I, O))
+        eff = np.where(A, I[:, :, None] * W, 0.0)
+        dis = np.where(A, 1 - (1 - O[:, :, None]) * W, 1.0)
+        I = (1 - damping) * I + damping * dis.prod(axis=1)
+        O = (1 - damping) * O + damping * (1 - (1 - eff).prod(axis=1))
+    n = 2 * M.sum()
+    loss = float((((I - T) ** 2 + (O - (1 - T)) ** 2) * M).sum() / n)
+    if not grad:
+        return loss, I, O
+    gI, gO = 2 * (I - T) * M / n, 2 * (O - (1 - T)) * M / n
+    gW = np.zeros(W.shape)
+    for I_t, O_t in reversed(history):
+        eff = np.where(A, I_t[:, :, None] * W, 0.0)
+        dis = np.where(A, 1 - (1 - O_t[:, :, None]) * W, 1.0)
+        gdis = damping * gI[:, None, :] * _exclusive_prod(dis) * A
+        geff = damping * gO[:, None, :] * _exclusive_prod(1 - eff) * A
+        gI = (1 - damping) * gI + (geff * W).sum(axis=2)
+        gO = (1 - damping) * gO + (gdis * W).sum(axis=2)
+        gW += geff * I_t[:, :, None] - gdis * (1 - O_t[:, :, None])
+    gz = gW * W * (1 - W)
+    gtheta = np.zeros_like(theta)
+    np.add.at(gtheta, pack["R"][M], (beta * (gz.sum(axis=2) - gz.sum(axis=1)))[M])
+    gbeta = float((gz * (th[:, :, None] - th[:, None, :])).sum())
+    return loss, gtheta, gbeta / (1 + np.exp(-rho))
+
+
+# Rôle : apprendre θ (un score par règle) et β par descente de gradient à
+# travers le point fixe, réglages du lab : Adam, pas 0,05, 200 époques, K = 60,
+# λ = 0,5, θ ~ N(0, 0,1²), β = softplus(1). θ est recentré après chaque pas
+# (jauge de l'article : seules les N - 1 différences sont identifiables).
+# Référence obligatoire de l'article : Bradley-Terry (une utilité par règle,
+# log σ(φ_gagnant - φ_perdant)) entraîné sur les MÊMES paires, mêmes réglages.
+def train_priorities(knowledge: dict, rows: list[dict]) -> dict:
+    rules = knowledge["rules"]
+    cases = conflict_cases(knowledge, rows)
+    rng = np.random.default_rng(SEED)
+    out = {"conflict_cases": len(cases), "theta": np.zeros(len(rules)), "beta": 1.0,
+           "bt_theta": np.zeros(len(rules)), "trained": False}
+    if not cases or not rules:
+        return out
+    pack = _pack(cases, [r["conclusion"] for r in rules])
+    pairs = [(app[i], app[j]) for app, t in cases for i in range(len(app))
+             for j in range(len(app)) if t[i] == 1 and t[j] == 0
+             and rules[app[i]]["conclusion"] != rules[app[j]]["conclusion"]]
+
+    def adam(params, grads, state, t, lr=PRIORITY_LR, b1=.9, b2=.999):
+        for key in params:
+            state[key + "m"] = b1 * state.get(key + "m", 0) + (1 - b1) * grads[key]
+            state[key + "v"] = b2 * state.get(key + "v", 0) + (1 - b2) * grads[key] ** 2
+            m_hat = state[key + "m"] / (1 - b1 ** t)
+            v_hat = state[key + "v"] / (1 - b2 ** t)
+            params[key] = params[key] - lr * m_hat / (np.sqrt(v_hat) + 1e-8)
+
+    params, state = {"theta": rng.normal(0, .1, len(rules)), "rho": 1.0}, {}
+    first = None
+    for t in range(1, PRIORITY_EPOCHS + 1):
+        loss, gth, grho = _u2_loss_grad(params["theta"], params["rho"], pack,
+                                        PRIORITY_STEPS, PRIORITY_DAMPING)
+        first = loss if first is None else first
+        adam(params, {"theta": gth, "rho": grho}, state, t)
+        params["theta"] = params["theta"] - params["theta"].mean()
+    loss, I, O = _u2_loss_grad(params["theta"], params["rho"], pack,
+                               PRIORITY_STEPS, PRIORITY_DAMPING, grad=False)
+    exact = (((I >= .5) == (pack["T"] == 1)) & ((O >= .5) == (pack["T"] == 0)) | ~pack["M"]).all(axis=1)
+    bt, bt_state = {"theta": rng.normal(0, .1, len(rules))}, {}
+    win = np.asarray([p[0] for p in pairs], int)
+    lose = np.asarray([p[1] for p in pairs], int)
+    for t in range(1, PRIORITY_EPOCHS + 1):
+        if not len(win):
+            break
+        s = 1 / (1 + np.exp(-(bt["theta"][win] - bt["theta"][lose])))
+        g = np.zeros(len(rules))
+        np.add.at(g, win, -(1 - s) / len(win))
+        np.add.at(g, lose, (1 - s) / len(win))
+        adam(bt, {"theta": g}, bt_state, t)
+        bt["theta"] = bt["theta"] - bt["theta"].mean()
+    order = [r for r in range(len(rules)) if r in set(pack["R"][pack["M"]])]
+    agree = (float(np.corrcoef(rankdata(params["theta"][order]), rankdata(bt["theta"][order]))[0, 1])
+             if len(order) > 2 else None)
+    return {"conflict_cases": len(cases), "pairs": len(pairs), "trained": True,
+            "theta": params["theta"], "beta": float(np.log1p(np.exp(params["rho"]))),
+            "bt_theta": bt["theta"], "loss_initial": round(first, 6), "loss_final": round(loss, 6),
+            "train_exact_match": round(float(exact.mean()), 4),
+            "u2_vs_bt_rank_correlation": None if agree is None or not np.isfinite(agree) else round(agree, 4)}
+
+
+# Rôle : décider un essai avec les priorités apprises (U2) ou Bradley-Terry.
+# Méthode U2 : même dynamique que l'entraînement sur les règles applicables ;
+# une conclusion est acceptée si une de ses règles finit I >= 0,5 et O < 0,5
+# (lecture par seuil de l'article, Corollaire 32). Score HIGH continu tiré du
+# canal I : (max I_high + 1 - max I_low) / 2. Méthode BT : la règle applicable
+# de plus grande utilité gagne (arg max φ, comme la référence de l'article).
+def decide_with_priorities(knowledge: dict, learned: dict, facts: dict) -> dict:
+    rules = knowledge["rules"]
+    app = [i for i, r in enumerate(rules) if all(condition_holds(c, facts) for c in r["conditions"])]
+    concl = [rules[i]["conclusion"] for i in app]
+    result = {}
+    if len(set(concl)) >= 2:
+        pack = _pack([(app, [0.0] * len(app))], [r["conclusion"] for r in rules])
+        rho = float(np.log(np.expm1(max(learned["beta"], 1e-6))))
+        _, I, O = _u2_loss_grad(learned["theta"], rho, pack, PRIORITY_STEPS,
+                                PRIORITY_DAMPING, grad=False)
+        I, O = I[0, :len(app)], O[0, :len(app)]
+    else:
+        I, O = np.ones(len(app)), np.zeros(len(app))
+    accepted = sorted({c for c, i, o in zip(concl, I, O) if i >= .5 and o < .5})
+    status = "SUPPORTED" if len(accepted) == 1 else "UNDECIDED" if not accepted else "INCONSISTENT"
+    best = lambda label: max([i for c, i in zip(concl, I) if c == label], default=0.0)
+    result["u2"] = {"status": status, "decision": accepted[0] if status == "SUPPORTED" else "ABSTAIN",
+                    "accepted_conclusions": accepted, "score_high": (best("high") + 1 - best("low")) / 2,
+                    "applicable_rules": [{"rule_id": rules[i]["id"], "conclusion": c,
+                                          "I": round(float(x), 4), "O": round(float(o), 4)}
+                                         for i, c, x, o in zip(app, concl, I, O)]}
+    if app:
+        top = max(app, key=lambda i: learned["bt_theta"][i])
+        util = lambda label: max([learned["bt_theta"][i] for i in app if rules[i]["conclusion"] == label],
+                                 default=-6.0)
+        result["bt"] = {"status": "SUPPORTED", "decision": rules[top]["conclusion"],
+                        "score_high": float(1 / (1 + np.exp(-(util("high") - util("low"))))),
+                        "applicable_rules": [{"rule_id": rules[i]["id"], "conclusion": rules[i]["conclusion"],
+                                              "utility": round(float(learned["bt_theta"][i]), 4)} for i in app]}
+    else:
+        result["bt"] = {"status": "UNDECIDED", "decision": "ABSTAIN", "score_high": .5,
+                        "applicable_rules": []}
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Arguments épistémiques APPRIS sur la tâche artefact du dataset (actions
+# demandées : repos, yeux, tête, mâchoire/déglutition) au lieu de seuils fixés.
+# ---------------------------------------------------------------------------
+
+# Rôle : regrouper les 11 consignes de la tâche artefact en 4 classes.
+def artefact_category(text: str) -> str | None:
+    t = str(text or "").lower()
+    if "repos" in t:
+        return "rest"
+    if "cligner" in t or "yeux" in t:       # avant "tete" : « sans bouger la tete, deplacer les yeux »
+        return "ocular"
+    if "tete" in t:
+        return "head"
+    if "machoire" in t or "deglutir" in t:
+        return "muscle"
+    return None
+
+
+# Rôle : extraire les fenêtres de la tâche artefact des participants étudiés.
+# Méthode : mêmes fenêtres (6 s, 1 s après le début de la consigne) et mêmes
+# caractéristiques que les essais émotionnels ; étiquette = classe d'artefact
+# de la consigne. Aucun label émotionnel n'est lu ici.
+def collect_artefacts(data_dir: Path, participants: set[str]) -> list[dict]:
+    import pyedflib
+
+    rows = []
+    # La tâche artefact ne contient qu'environ une fenêtre de repos par session ;
+    # les consignes « repos calme… » de la tâche resting-state complètent cette
+    # classe (yeux ouverts, fermés, sans clignements).
+    paths = [(bdf, task) for task in ("artefact", "resting-state")
+             for bdf in sorted(data_dir.glob(f"{SOURCE}/P*/P*_task-{task}_*.bdf"))]
+    for bdf, task in paths:
+        if bdf.parent.name not in participants:
+            continue
+        try:
+            with pyedflib.EdfReader(str(bdf)) as reader:
+                layout = sensor_layout(bdf, reader)
+                duration = float(reader.getFileDuration())
+                for event, onset in session_events(bdf, task):
+                    label = artefact_category(event.get("instruction_text"))
+                    w = choose_window(onset, float(event.get("duration_s") or 0), duration)
+                    if label is None or w is None:
+                        continue
+                    try:
+                        rows.append({"participant": bdf.parent.name, "recording": bdf.stem,
+                                     "instruction": event.get("instruction_text", ""),
+                                     "label": label, "onset_s": round(w[0], 3),
+                                     **featurize_window(reader, layout, *w)})
+                    except (ValueError, OSError):
+                        continue
+        except (OSError, ValueError) as exc:
+            print(f"  [SKIP artefact] {bdf.name}: {exc}")
+    print(f"[ARTEFACTS] {len(rows)} fenêtres, classes {dict(Counter(r['label'] for r in rows))}")
+    return rows
+
+
+# Rôle : croyance épistémique d'un essai d'après les règles d'artefact apprises.
+def epistemic_belief(knowledge: dict | None, facts: dict) -> str | None:
+    if not knowledge or not knowledge["rules"]:
+        return None
+    verdict = reason_with_rules(knowledge, facts)
+    return verdict["decision"] if verdict["status"] == "SUPPORTED" and verdict["decision"] != "rest" else None
 
 
 # Rôle : faire fonctionner le moteur NOESIS même avec le seul sample HABS,
@@ -1245,17 +1523,25 @@ def cross_validate(train: list[dict], verbose: bool = True) -> dict:
 # constante -> 0, absente -> NaN. Les labels ne sont jamais utilisés, mais les
 # caractéristiques du participant de test le sont : calibration transductive
 # sans label, qui suppose plusieurs essais d'un sujet avant de décider.
-def normalize_by_participant(rows: list[dict]) -> list[dict]:
+# reference : lignes dont on tire médiane/MAD (par défaut rows). Les fenêtres
+# de la tâche artefact sont exprimées par rapport aux essais émotionnels du
+# même participant, pour que les règles épistémiques apprises sur elles
+# s'appliquent telles quelles aux essais émotionnels.
+def normalize_by_participant(rows: list[dict], reference: list[dict] | None = None) -> list[dict]:
     out = [dict(r) for r in rows]
+    reference = rows if reference is None else reference
     for person in sorted(set(r["participant"] for r in rows)):
         idx = [i for i, r in enumerate(rows) if r["participant"] == person]
+        ref = [r for r in reference if r["participant"] == person] or [rows[i] for i in idx]
         x = np.asarray([[rows[i].get(c, np.nan) for c in ALL_FEATURES] for i in idx], float)
         x[~np.isfinite(x)] = np.nan
+        xr = np.asarray([[r.get(c, np.nan) for c in ALL_FEATURES] for r in ref], float)
+        xr[~np.isfinite(xr)] = np.nan
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)   # colonnes toutes NaN
-            med = np.nanmedian(x, axis=0)
-            scale = 1.4826 * np.nanmedian(np.abs(x - med), axis=0)
-            scale = np.where(scale > 1e-12, scale, np.nanstd(x, axis=0))
+            med = np.nanmedian(xr, axis=0)
+            scale = 1.4826 * np.nanmedian(np.abs(xr - med), axis=0)
+            scale = np.where(scale > 1e-12, scale, np.nanstd(xr, axis=0))
         z = (x - med) / np.where(scale > 1e-12, scale, 1.0)
         for k, i in enumerate(idx):
             out[i].update(zip(ALL_FEATURES, z[k].tolist()))
@@ -1266,8 +1552,11 @@ def normalize_by_participant(rows: list[dict]) -> list[dict]:
 # Méthode : ridge EEG seul et multimodal (alpha par validation croisée),
 # règles + exceptions brutes (port fidèle du lab) et mêmes règles filtrées par
 # stabilité inter-sujets (HABS v27.1), chacune décidée par le point fixe.
+# Variantes ajoutées sur la base stable : stable_epistemic (sape par les
+# croyances apprises sur la tâche artefact), stable_u2 (priorités apprises à
+# travers le point fixe, article §7.2) et stable_bt (référence Bradley-Terry).
 def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
-                    verbose: bool = True) -> dict:
+                    verbose: bool = True, epistemic_kb: dict | None = None) -> dict:
     cv = cross_validate(train, verbose)
     alpha = cv["selected_alpha"]
     kb = {"raw": learn_rules(train, RULE_FEATURES, "label", lines),
@@ -1278,10 +1567,25 @@ def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
             print(f"[REGLES {name}] {len(k['rules'])} règles et {len(k['priorities'])} "
                   f"exceptions retenues sur {k['dataset']['candidate_rules']} candidates ; "
                   f"{k['dataset']['stability_rejects']} rejetées pour instabilité inter-sujets")
-    return {"cv": cv, "kb": kb,
+    ruled = {name: [reason_with_rules(k, r) for r in test] for name, k in kb.items()}
+    beliefs = [epistemic_belief(epistemic_kb, r) for r in test]
+    if EPISTEMIC:
+        ruled["stable_epistemic"] = [reason_with_rules(kb["stable"], r, b)
+                                     for r, b in zip(test, beliefs)]
+    learned = train_priorities(kb["stable"], train) if LEARN_PRIORITIES else None
+    if learned is not None:
+        decided = [decide_with_priorities(kb["stable"], learned, r) for r in test]
+        ruled["stable_u2"] = [d["u2"] for d in decided]
+        ruled["stable_bt"] = [d["bt"] for d in decided]
+        if verbose:
+            print(f"[PRIORITES U2] {learned['conflict_cases']} conflits d'entraînement ; perte "
+                  f"{learned.get('loss_initial')} -> {learned.get('loss_final')} ; exact "
+                  f"{learned.get('train_exact_match')} ; corrélation de rang U2/BT "
+                  f"{learned.get('u2_vs_bt_rank_correlation')}")
+    return {"cv": cv, "kb": kb, "learned": learned, "beliefs": beliefs,
             "eeg": ridge_scores(train, test, EEG_FEATURES, alpha["eeg_only"]),
             "multi": ridge_scores(train, test, ALL_FEATURES, alpha["multimodal"]),
-            "ruled": {name: [reason_with_rules(k, r) for r in test] for name, k in kb.items()}}
+            "ruled": ruled}
 
 
 # Rôle : extraire, pour UN pli, les sorties par essai et les métriques par sujet.
@@ -1308,18 +1612,23 @@ def fold_outputs(fit: dict, train: list[dict], test: list[dict],
     out["gate"] = [d["final_decision"] for d in out["gate_decisions"]]
     conf = multi.max(axis=1)
     correct = np.asarray([p == t for p, t in zip(out["multi"], out["y"])])
-    decided = {"rules_raw": [s == "SUPPORTED" for s in out["status_raw"]],
-               "rules_stable": [s == "SUPPORTED" for s in out["status_stable"]],
-               "gate": [d != "ABSTAIN" for d in out["gate"]]}
+    decided = {f"rules_{name}": [s == "SUPPORTED" for s in out[f"status_{name}"]]
+               for name in fit["ruled"]}
+    decided["gate"] = [d != "ABSTAIN" for d in out["gate"]]
     for name, mask in decided.items():
         out[f"confmatch_{name}"] = confidence_at_coverage(conf, correct, int(sum(mask)))
+    # Part des essais émotionnels jugés contaminés par les règles épistémiques.
+    out["beliefs"] = fit["beliefs"]
     if TARGET == "valence":
         people = sorted(set(r["participant"] for r in train))
         p_train = float(np.mean([np.mean([r["label"] == "high" for r in train
                                           if r["participant"] == p]) for p in people]))
         prior = float(np.mean([r["label"] == "high" for r in train]))
         scores = {name: fit[name][0][:, fit[name][1].index("high")] for name in ("eeg", "multi")}
-        scores.update({f"rules_{name}": np.asarray([rule_score(d, prior) for d in ruled])
+        # U2 et BT fournissent leur propre score HIGH ; les autres variantes
+        # passent par la lecture empirique v27 des règles restées IN.
+        scores.update({f"rules_{name}": np.asarray([d["score_high"] if "score_high" in d
+                                                    else rule_score(d, prior) for d in ruled])
                        for name, ruled in fit["ruled"].items()})
         out.update(p_train=round(p_train, 4), scores=scores,
                    subjects={name: subject_metrics(test, s, p_train)["per_subject"]
@@ -1338,7 +1647,8 @@ def summarize(outs: list[dict]) -> tuple[dict, dict]:
     headline = {"accuracy_majority": accuracy(cat("majority"), y)}
     for name in ("eeg", "multi"):
         headline[f"accuracy_{name}"] = accuracy(cat(name), y)
-    for name in ("raw", "stable"):
+    variants = [k[len("status_"):] for k in outs[0] if k.startswith("status_")]
+    for name in variants:
         decisions, status = cat(f"rules_{name}"), cat(f"status_{name}")
         decided = [(d, t) for d, s, t in zip(decisions, status, y) if s == "SUPPORTED"]
         headline[f"accuracy_rules_{name}"] = accuracy(decisions, y)
@@ -1350,10 +1660,12 @@ def summarize(outs: list[dict]) -> tuple[dict, dict]:
     headline["coverage_gate"] = round(len(accepted) / len(y), 4)
     headline["accuracy_on_decided_gate"] = accuracy(*zip(*accepted)) if accepted else None
     # Comparateur V30.2 : ridge le plus confiant, même nombre d'essais décidés.
-    for name in ("rules_raw", "rules_stable", "gate"):
+    for name in [f"rules_{v}" for v in variants] + ["gate"]:
         hits = cat(f"confmatch_{name}")
         headline[f"accuracy_confidence_at_coverage_{name}"] = (
             round(float(np.mean(hits)), 4) if hits else None)
+    beliefs = cat("beliefs")
+    headline["epistemic_flagged_fraction"] = round(float(np.mean([b is not None for b in beliefs])), 4)
     subjects = {}
     if TARGET == "valence":
         for o in outs:
@@ -1365,17 +1677,59 @@ def summarize(outs: list[dict]) -> tuple[dict, dict]:
     return headline, subjects
 
 
+# Rôle : apprendre les arguments épistémiques d'un pli et les évaluer.
+# Méthode : règles + exceptions + filtre de stabilité inter-sujets (même
+# learner que les règles pratiques) sur les fenêtres artefact des seuls
+# participants d'entraînement ; classes repos/oculaire/tête/muscle. Contrôle :
+# accuracy de ces règles sur les fenêtres artefact des participants de TEST
+# (consigne réellement exécutée), seule preuve qu'elles détectent l'artefact.
+def learn_epistemic(artefacts: list[dict], train_people: set[str]) -> tuple[dict | None, dict]:
+    idx = [i for i, a in enumerate(artefacts) if a["participant"] in train_people]
+    train = [artefacts[i] for i in idx]
+    if len({a["label"] for a in train}) < 2:
+        return None, {"status": "NO_ARTEFACT_TRAINING_DATA", "train_windows": len(train)}
+    kb = learn_rules(train, ALL_FEATURES, "label", [i + 2 for i in idx],
+                     subjects=[a["participant"] for a in train])
+    held = [a for a in artefacts if a["participant"] not in train_people]
+    verdicts = [reason_with_rules(kb, a) for a in held]
+    decided = [(v["decision"], a["label"]) for v, a in zip(verdicts, held) if v["status"] == "SUPPORTED"]
+    contaminated = [a["label"] != "rest" for a in held]
+    flagged = [epistemic_belief(kb, a) is not None for a in held]
+    diag = {"train_windows": len(train), "rules": len(kb["rules"]),
+            "rules_by_class": dict(Counter(r["conclusion"] for r in kb["rules"])),
+            "heldout_windows": len(held),
+            "heldout_coverage": round(len(decided) / len(held), 4) if held else None,
+            "heldout_accuracy_on_decided": accuracy(*zip(*decided)) if decided else None,
+            # artefact (oculaire/tête/muscle) contre repos, sur les sujets de test
+            "heldout_artefact_recall": (round(float(np.mean([f for f, c in zip(flagged, contaminated) if c])), 4)
+                                        if any(contaminated) else None),
+            "heldout_rest_false_alarm": (round(float(np.mean([f for f, c in zip(flagged, contaminated) if not c])), 4)
+                                         if not all(contaminated) else None)}
+    return kb, diag
+
+
 # Rôle : entraîner et évaluer chaque pli indépendamment ; raw = valeurs
-# brutes, mêmes lignes que scaled, lues par la seule porte qualité.
+# brutes, mêmes lignes que scaled, lues par la seule porte qualité. Les
+# règles épistémiques ne dépendent pas des labels de valence : elles sont
+# apprises une fois par pli et réutilisées telles quelles par les permutations.
 def evaluate_splits(scaled: list[dict], splits: list, raw: list[dict],
-                    verbose: bool = True) -> list:
+                    verbose: bool = True, artefacts: list[dict] | None = None,
+                    cache: dict | None = None) -> list:
     results = []
+    cache = {} if cache is None else cache
     for k, (ids_train, ids_test) in enumerate(splits):
         train, test = [scaled[i] for i in ids_train], [scaled[i] for i in ids_test]
         if verbose and len(splits) > 1:
             print(f"[PLI {k + 1}/{len(splits)}] test = "
                   f"{sorted(set(r['participant'] for r in test))}", flush=True)
-        fit = fit_and_predict(train, test, [int(i) + 2 for i in ids_train], verbose)
+        if k not in cache:
+            cache[k] = (learn_epistemic(artefacts, {r["participant"] for r in train})
+                        if EPISTEMIC and artefacts else (None, {"status": "NO_ARTEFACT_DATA"}))
+            if verbose:
+                print(f"[EPISTEMIQUE] {cache[k][1]}")
+        fit = fit_and_predict(train, test, [int(i) + 2 for i in ids_train], verbose,
+                              epistemic_kb=cache[k][0])
+        fit["epistemic"] = cache[k]
         results.append((fit, train, test,
                         fold_outputs(fit, train, test, [raw[i] for i in ids_test])))
     return results
@@ -1387,13 +1741,16 @@ def evaluate_splits(scaled: list[dict], splits: list, raw: list[dict],
 # validation croisée, ridge, règles et raisonnement, mêmes découpages. Par
 # métrique : p = (1 + #{nul >= observé}) / (1 + B), B = réplicats définis.
 def permutation_test(scaled: list[dict], splits: list, observed: dict,
-                     raw: list[dict]) -> dict:
+                     raw: list[dict], cache: dict | None = None) -> dict:
     rng = np.random.default_rng(SEED + 1)
     groups = {}
     for i, r in enumerate(scaled):
         groups.setdefault(r["participant"], []).append(i)
+    # Couvertures et part d'essais contaminés ne dépendent pas (ou pas
+    # seulement) du label : elles ne sont pas des statistiques de test.
     keys = [k for k, v in observed.items()
-            if v is not None and not k.startswith("coverage") and k != "accuracy_majority"]
+            if v is not None and not k.startswith(("coverage", "epistemic_"))
+            and k != "accuracy_majority"]
     null = {k: [] for k in keys}
     done = 0
     for b in range(PERMUTATIONS):
@@ -1408,7 +1765,8 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict,
             for i, lab in zip(idx, rng.permutation([labels[i] for i in idx])):
                 labels[i] = str(lab)
         rows = [dict(r, label=lab) for r, lab in zip(scaled, labels)]
-        headline, _ = summarize([o for *_, o in evaluate_splits(rows, splits, raw, verbose=False)])
+        headline, _ = summarize([o for *_, o in evaluate_splits(rows, splits, raw, verbose=False,
+                                                                 cache=cache)])
         for k in keys:
             if headline.get(k) is not None:
                 null[k].append(headline[k])
@@ -1433,9 +1791,11 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict,
 # Modèles et règles voient les caractéristiques normalisées (scaled) ; la
 # porte qualité NOESIS garde les valeurs brutes, car ses seuils sont absolus.
 # L'accuracy conditionnelle ne remplace JAMAIS l'accuracy totale.
-def supervised_experiment(rows: list[dict], scaled: list[dict]) -> tuple:
+def supervised_experiment(rows: list[dict], scaled: list[dict],
+                          artefacts: list[dict] | None = None) -> tuple:
     splits = participant_folds(rows) if FOLDS else [participant_split(rows)]
-    results = evaluate_splits(scaled, splits, rows)
+    cache = {}
+    results = evaluate_splits(scaled, splits, rows, artefacts=artefacts, cache=cache)
     headline, subjects = summarize([o for *_, o in results])
     trace, predictions, folds = [], [], []
     for k, (fit, train, test, out) in enumerate(results):
@@ -1448,7 +1808,7 @@ def supervised_experiment(rows: list[dict], scaled: list[dict]) -> tuple:
                     "multimodal_raw_prediction": multi_labels[int(np.argmax(multi[j]))],
                     "final_decision": decision["final_decision"], "reason": decision["why"],
                     "score_uncalibrated": decision["score_uncalibrated"],
-                    "margin": decision["margin"]}
+                    "margin": decision["margin"], "epistemic_belief": fit["beliefs"][j]}
             for name, ruled in fit["ruled"].items():
                 pred[f"rules_{name}_status"] = ruled[j]["status"]
                 pred[f"rules_{name}_decision"] = ruled[j]["decision"]
@@ -1475,6 +1835,17 @@ def supervised_experiment(rows: list[dict], scaled: list[dict]) -> tuple:
                              "stability_rejects": kb["dataset"]["stability_rejects"],
                              "status_counts": dict(Counter(d["status"] for d in fit["ruled"][name]))}
                       for name, kb in fit["kb"].items()},
+            "variant_status_counts": {name: dict(Counter(d["status"] for d in ruled))
+                                      for name, ruled in fit["ruled"].items()},
+            "epistemic": fit["epistemic"][1],
+            "epistemic_beliefs_on_test": dict(Counter(str(b) for b in fit["beliefs"])),
+            **({"learned_priorities": {
+                **{k: v for k, v in fit["learned"].items() if k not in ("theta", "bt_theta")},
+                "theta_by_rule": {r["id"]: round(float(t), 4) for r, t in
+                                  zip(fit["kb"]["stable"]["rules"], fit["learned"]["theta"])},
+                "bt_utility_by_rule": {r["id"]: round(float(t), 4) for r, t in
+                                       zip(fit["kb"]["stable"]["rules"], fit["learned"]["bt_theta"])}}}
+               if fit["learned"] else {}),
             **({"p_train": out["p_train"]} if TARGET == "valence" else {}),
             "quality_gate_threshold": fit["cv"]["quality_gate_threshold"],
             "cross_validation": fit["cv"]})
@@ -1501,8 +1872,9 @@ def supervised_experiment(rows: list[dict], scaled: list[dict]) -> tuple:
                                       "p_train_by_fold": [f["p_train"] for f in folds]}
         metrics["per_subject"] = subjects
     if PERMUTATIONS:
-        metrics["permutation_test"] = permutation_test(scaled, splits, headline, rows)
+        metrics["permutation_test"] = permutation_test(scaled, splits, headline, rows, cache=cache)
     knowledge = {name: [fit["kb"][name] for fit, *_ in results] for name in ("raw", "stable")}
+    knowledge["epistemic"] = [fit["epistemic"][0] for fit, *_ in results]
     return predictions, metrics, trace, knowledge
 
 
@@ -1563,8 +1935,19 @@ def process(data_dir: Path, out_dir: Path) -> None:
         out_dir / "demo_features.tsv", sep="\t", index=False)
     if len(set(r["participant"] for r in labeled)) >= 3 and len(set(
             r["label"] for r in labeled)) >= 2:
+        # Tâche artefact des mêmes participants : base des arguments épistémiques.
+        artefacts = collect_artefacts(data_dir, {r["participant"] for r in labeled}) if EPISTEMIC else []
+        columns = ["participant", "recording", "instruction", "label", "onset_s", *ALL_FEATURES]
+        pd.DataFrame(artefacts, columns=columns).to_csv(
+            out_dir / "artefact_features.tsv", sep="\t", index=False)
+        if NORMALIZE == "participant" and artefacts:
+            artefacts = normalize_by_participant(artefacts, reference=labeled)
+            pd.DataFrame(artefacts, columns=columns).to_csv(
+                out_dir / "artefact_features_zscore.tsv", sep="\t", index=False)
+        report["artefact_windows"] = len(artefacts)
         try:
-            predictions, result, prediction_trace, knowledge = supervised_experiment(labeled, scaled)
+            predictions, result, prediction_trace, knowledge = supervised_experiment(
+                labeled, scaled, artefacts)
             trace.extend(prediction_trace)
             report["evaluation"] = result
             pd.DataFrame(predictions).to_csv(out_dir / "predictions.tsv",
@@ -1582,6 +1965,11 @@ def process(data_dir: Path, out_dir: Path) -> None:
                 (out_dir / filename).write_text(
                     json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
                     encoding="utf-8")
+            # Arguments épistémiques appris sur la tâche artefact, un par pli ;
+            # leurs lignes de provenance renvoient à artefact_features*.tsv.
+            (out_dir / "learned_epistemic_rules.json").write_text(
+                json.dumps({"folds": knowledge["epistemic"]}, ensure_ascii=False, indent=2,
+                           allow_nan=False), encoding="utf-8")
             print("[RESULTATS]", json.dumps(result["headline"], ensure_ascii=False))
             for k, v in result.get("permutation_test", {}).get("metrics", {}).items():
                 print(f"[PERMUTATION] {k}: observé {v['observed']} | nul moyen "
@@ -1708,9 +2096,49 @@ def self_test() -> None:
     assert sorted(tested) == sorted(r["participant"] for r in fake)
     assert all(set(fake[i]["participant"] for i in tr).isdisjoint(fake[i]["participant"] for i in te)
                for tr, te in splits)
+    # Article §7.2 : gradient manuel à travers U2 = différences finies centrées.
+    toy_rules = [{"id": f"r{i}", "conclusion": c, "conditions": [{"field": f"f{i}", "op": "gt", "value": 0.0}],
+                  "quality": {"weight": 1.0}} for i, c in enumerate(["high", "low", "high", "low"])]
+    toy_kb = {"rules": toy_rules, "priorities": []}
+    pack = _pack([([0, 1], [0., 1.]), ([0, 3], [1., 0.]), ([1, 2, 3], [1., 0., 1.])],
+                 [r["conclusion"] for r in toy_rules])
+    th0, rho0 = np.asarray([.3, -.2, .1, -.15]), .4
+    _, g_th, g_rho = _u2_loss_grad(th0, rho0, pack, 20, .5)
+    num = [(_u2_loss_grad(th0 + e, rho0, pack, 20, .5, grad=False)[0]
+            - _u2_loss_grad(th0 - e, rho0, pack, 20, .5, grad=False)[0]) / 2e-6
+           for e in np.eye(4) * 1e-6]
+    num_rho = (_u2_loss_grad(th0, rho0 + 1e-6, pack, 20, .5, grad=False)[0]
+               - _u2_loss_grad(th0, rho0 - 1e-6, pack, 20, .5, grad=False)[0]) / 2e-6
+    assert np.allclose(g_th, num, rtol=1e-5, atol=1e-9) and abs(g_rho - num_rho) < 1e-7, (g_th, num)
+    # Ordre caché r1 > r2 > r0 > r3 : appris sur les seuls conflits par paires,
+    # composé sans erreur sur des conflits à trois règles jamais vus.
+    hidden = {"r1": 4, "r2": 3, "r0": 2, "r3": 1}
+    def toy_row(active):
+        winner = max(active, key=lambda i: hidden[f"r{i}"])
+        return {**{f"f{i}": 1.0 if i in active else -1.0 for i in range(4)},
+                "label": toy_rules[winner]["conclusion"]}
+    learned = train_priorities(toy_kb, [toy_row(p) for p in [(0, 1), (0, 3), (1, 2), (2, 3)] for _ in range(3)])
+    assert learned["train_exact_match"] == 1.0, learned
+    for active in [(0, 1, 2), (0, 2, 3), (1, 2, 3)]:
+        assert decide_with_priorities(toy_kb, learned, toy_row(active))["u2"]["decision"] == toy_row(active)["label"]
+    # Arguments épistémiques : la croyance « contaminé » sape la règle EEG
+    # (OUT) mais pas la règle physiologique, qui décide alors seule.
+    epi_kb = {"rules": [{"id": "eeg", "conclusion": "high", "quality": {},
+                         "conditions": [{"field": "eeg_delta_frontal", "op": "gt", "value": 0.0}]},
+                        {"id": "ecg", "conclusion": "low", "quality": {},
+                         "conditions": [{"field": "ecg_bpm", "op": "gt", "value": 0.0}]}], "priorities": []}
+    case = {"eeg_delta_frontal": 1.0, "ecg_bpm": 1.0}
+    assert reason_with_rules(epi_kb, case)["status"] == "UNDECIDED"
+    sapped = reason_with_rules(epi_kb, case, "head")
+    assert sapped["decision"] == "low" and sapped["undermined_rules"] == ["eeg"], sapped
+    assert [artefact_category(t) for t in ("repos calme yeux fermes", "cligner des yeux",
+            "sans bouger la tete, deplacer les yeux de haut en bas", "tourner la tete de gauche a droite.",
+            "serrer la machoire", "deglutir a repetition")] == ["rest", "ocular", "ocular", "head",
+                                                               "muscle", "muscle"]
     print("SELF-TEST OK : EEG spectral, NOESIS point fixe/méta-attaque, "
           "hold-out participant, refus qualité, unité GSR, règles + exceptions, "
-          "normalisation robuste, stabilité inter-sujets, AUC et lecture v27, plis.")
+          "normalisation robuste, stabilité inter-sujets, AUC et lecture v27, plis, "
+          "gradient U2 = différences finies, priorités composées, sape épistémique.")
 
 
 # Rôle : autoriser le test Python direct sans contourner l'interface HABS.
