@@ -127,6 +127,15 @@ MAX_DEMO_EVENTS = 8
 # mâchoire » donne 0,30 et les autres fenêtres 0,06-0,23 : seuil provisoire,
 # calibré sur UN seul participant, à revalider sur davantage de sujets.
 MUSCLE_THRESHOLD = .25
+# Idées reprises de NOESIS-HABS V30.2 (~/HABS/NOESIS_HABS_V302_SUBMISSION.zip) :
+# (1) porte qualité : seuil de confiance appris en validation, couverture
+#     minimale GATE_MIN_COVERAGE ; (2) toute abstention est comparée à un seuil
+#     de confiance de même couverture ; (3) tri optionnel des canaux EEG avant
+#     agrégation spectrale (écart-type 0,05-150 µV, étendue 1-99 % < 450 µV).
+#     Désactivé par défaut : pensé pour PREPROCESSED (CURATED dérive) et le
+#     pipeline de confirmation doit rester celui qui a donné l'AUC 0,546.
+GATE_MIN_COVERAGE = float(os.getenv("HABS_GATE_MIN_COVERAGE", "0.20"))
+CHANNEL_SCREEN = os.getenv("HABS_CHANNEL_SCREEN", "0") == "1"
 
 # Les bandes sont des DESCRIPTEURS du signal, pas des marqueurs exclusifs
 # d'une émotion. Les densités spectrales sont intégrées en microvolts².
@@ -277,6 +286,15 @@ def eeg_features(data: np.ndarray, names: list[str], fs: float) -> dict:
     p2p = np.ptp(clean, axis=1)
     result["eeg_bad_channel_fraction"] = float(np.mean(p2p > 350.0))
     result["eeg_flat_channel_fraction"] = float(np.mean(p2p < 0.5))
+    if CHANNEL_SCREEN:
+        # Les fractions ci-dessus décrivent TOUS les canaux ; les spectres ne
+        # sont calculés que sur les canaux plausibles (critère V30.2).
+        sd = clean.std(axis=1)
+        spread = np.percentile(clean, 99, axis=1) - np.percentile(clean, 1, axis=1)
+        keep = (sd >= .05) & (sd <= 150.0) & (spread < 450.0)
+        if keep.sum() < 4:
+            raise ValueError("moins de 4 canaux EEG plausibles après tri")
+        clean, names = clean[keep], [n for n, k in zip(names, keep) if k]
     reref = clean - np.median(clean, axis=0, keepdims=True)
     reref -= reref.mean(axis=1, keepdims=True)
     nperseg = min(reref.shape[1], max(256, round(2 * fs)))
@@ -1040,16 +1058,16 @@ def reason_signal_quality(example: dict) -> dict:
     }
 
 
-# Rôle : construire un graphe reifié retraçant pourquoi une prédiction
-# automatique est acceptée ou refusée.
-# Méthode : les faits sont des tests explicites sur (i) anomalie EEG, (ii)
-# score maximal, (iii) écart entre les deux meilleurs scores. Une preuve
-# d'artefact attaque la décision; une méta-attaque issue du signal propre
-# peut neutraliser l'ARÊTE de qualité, mais jamais le contrôle de marge. Si
-# les preuves se contredisent, ou si l'acceptation n'est pas IN, on s'abstient.
-# Les seuils sont expérimentaux, NON validés cliniquement.
-def reason_prediction(scores: np.ndarray, labels: list[str],
-                      example: dict) -> dict:
+# Rôle : construire un graphe reifié retraçant pourquoi une prédiction ridge
+# multimodale est acceptée ou refusée (porte qualité).
+# Méthode : deux faits, (i) anomalie EEG (seuils absolus sur valeurs brutes),
+# (ii) score sous le seuil de confiance APPRIS EN VALIDATION (select_threshold,
+# idée V30.2 ; plus aucun seuil de score fixé à la main). Une preuve d'artefact
+# attaque la décision, une méta-attaque issue du signal propre neutralise
+# l'ARÊTE de qualité ; un score confiant attaque l'alternative. On accepte si
+# le candidat est IN et l'alternative OUT au point fixe, sinon on s'abstient.
+def reason_prediction(scores: np.ndarray, labels: list[str], example: dict,
+                      threshold: float) -> dict:
     ranking = np.argsort(scores)[::-1]
     first = int(ranking[0])
     second = int(ranking[1]) if len(ranking) > 1 else None
@@ -1063,44 +1081,65 @@ def reason_prediction(scores: np.ndarray, labels: list[str],
     bad_quality = (not all(np.isfinite((bad_fraction, flat_fraction, muscle)))
                    or bad_fraction > .30 or flat_fraction > .25
                    or muscle > MUSCLE_THRESHOLD)
-    low_margin = (second is not None and margin < .06)
-    low_score = score < max(.16, 1.4 / len(labels))
-    strong_margin = not low_margin
-    facts = {"poor_eeg_quality": bad_quality,
-             "clean_eeg_quality": not bad_quality,
-             "ambiguous_margin": low_margin,
-             "weak_model_score": low_score,
-             "decisive_margin": strong_margin}
-    top_node = "candidate_top"
-    alt_node = "candidate_alternative"
+    weak = score < threshold
+    facts = {"poor_eeg_quality": bad_quality, "clean_eeg_quality": not bad_quality,
+             "weak_model_score": weak, "confident_model_score": not weak}
+    top_node, alt_node = "candidate_top", "candidate_alternative"
     relation = [
         ("attack_quality_top", "poor_eeg_quality", top_node),
-        ("attack_quality_alt", "poor_eeg_quality", alt_node),
-        ("attack_margin_top", "ambiguous_margin", top_node),
-        ("attack_margin_alt", "ambiguous_margin", alt_node),
         ("attack_score_top", "weak_model_score", top_node),
-        ("attack_decisive_alt", "decisive_margin", alt_node),
-        # Exceptions de second ordre : les attaques sont elles-mêmes des nœuds.
+        ("attack_confident_alt", "confident_model_score", alt_node),
+        # Exception de second ordre : l'attaque est elle-même un nœud.
         ("meta_quality_top", "clean_eeg_quality", "attack_quality_top"),
-        ("meta_quality_alt", "clean_eeg_quality", "attack_quality_alt"),
     ]
     graph = noesis_fixed_point({top_node, alt_node}, relation, facts)
-    top_status = graph["states"][top_node]
-    alt_status = graph["states"][alt_node]
-    accepted = (graph["fixed_point_reached"] and not bad_quality
-                and not low_margin and not low_score
-                and top_status == "IN" and alt_status == "OUT")
+    accepted = (graph["fixed_point_reached"] and graph["states"][top_node] == "IN"
+                and graph["states"][alt_node] == "OUT")
     return {"raw_prediction": top, "alternative": alternative,
             "score_uncalibrated": round(score, 5),
             "margin": round(margin, 5),
+            "threshold_from_validation": round(float(threshold), 6),
             "final_decision": top if accepted else "ABSTAIN",
             "why": ("ACCEPTED" if accepted else
                     "POOR_QUALITY" if bad_quality else
-                    "LOW_MARGIN" if low_margin else
-                    "LOW_SCORE" if low_score else "LOGICAL_CONFLICT"),
+                    "LOW_SCORE" if weak else "LOGICAL_CONFLICT"),
             "logic": graph, "facts": facts,
             "edges": [{"node": rid, "source": src, "target": dst}
                       for rid, src, dst in relation]}
+
+
+# Rôle : fixer le seuil de confiance de la porte qualité SANS voir le test.
+# Méthode (idée V30.2) : prédictions hors-pli de la validation croisée par
+# participant du train ; parmi les seuils qui gardent au moins min_coverage
+# des essais, celui de meilleure accuracy de validation (à égalité, la plus
+# grande couverture). Si aucun seuil n'est admissible : 1.0, abstention totale.
+def select_threshold(conf: np.ndarray, correct: np.ndarray,
+                     min_coverage: float = GATE_MIN_COVERAGE) -> dict:
+    best = None
+    for t in np.unique(conf):
+        mask = conf >= t
+        coverage = float(mask.mean())
+        if coverage < min_coverage:
+            continue
+        key = (float(correct[mask].mean()), coverage)
+        if best is None or key > best[0]:
+            best = (key, float(t))
+    if best is None:
+        return {"threshold": 1.0, "validation_accuracy": None,
+                "validation_coverage": 0.0, "min_coverage": min_coverage}
+    (acc, coverage), t = best
+    return {"threshold": t, "validation_accuracy": round(acc, 4),
+            "validation_coverage": round(coverage, 4), "min_coverage": min_coverage}
+
+
+# Rôle : comparateur équitable de toute abstention (idée V30.2).
+# Méthode : pour une couverture donnée (k essais décidés), on prend les k
+# essais où le ridge multimodal est le plus confiant et on renvoie s'il a
+# raison sur chacun. Une abstention n'apporte quelque chose que si elle bat
+# CE comparateur, pas seulement l'accuracy totale.
+def confidence_at_coverage(conf: np.ndarray, correct: np.ndarray, k: int) -> list[bool]:
+    order = np.argsort(-conf, kind="stable")[:k]
+    return [bool(correct[i]) for i in order]
 
 
 # Rôle : compter les classifications correctes, sans exclure les erreurs.
@@ -1162,6 +1201,9 @@ def rule_score(ruled: dict, prior_high: float) -> float:
 def cross_validate(train: list[dict], verbose: bool = True) -> dict:
     sets = {"eeg_only": EEG_FEATURES, "multimodal": ALL_FEATURES}
     folds = []
+    # Prédictions hors-pli du multimodal (confiance, correct) pour chaque
+    # alpha : elles servent à fixer le seuil de la porte qualité.
+    oof = {a: ([], []) for a in RIDGE_ALPHAS}
     for person in sorted(set(r["participant"] for r in train)):
         fit = [r for r in train if r["participant"] != person]
         val = [r for r in train if r["participant"] == person]
@@ -1173,8 +1215,11 @@ def cross_validate(train: list[dict], verbose: bool = True) -> dict:
             fold[name] = {}
             for alpha in RIDGE_ALPHAS:
                 scores, labels = ridge_scores(fit, val, cols, alpha)
-                fold[name][str(alpha)] = accuracy(
-                    [labels[i] for i in np.argmax(scores, axis=1)], truth)
+                pred = [labels[i] for i in np.argmax(scores, axis=1)]
+                fold[name][str(alpha)] = accuracy(pred, truth)
+                if name == "multimodal":
+                    oof[alpha][0].extend(scores.max(axis=1).tolist())
+                    oof[alpha][1].extend(p == t for p, t in zip(pred, truth))
         folds.append(fold)
         if verbose:
             print(f"[CV] pli {person} : majorité {fold['majority_baseline']}, "
@@ -1183,11 +1228,13 @@ def cross_validate(train: list[dict], verbose: bool = True) -> dict:
                    for a in RIDGE_ALPHAS} for name in sets}
     selected = {name: max(RIDGE_ALPHAS, key=lambda a: (mean[name][str(a)], a))
                 for name in sets}
+    conf, correct = (np.asarray(v, float) for v in oof[selected["multimodal"]])
     return {"scheme": "leave-one-participant-out sur le train uniquement",
             "folds": folds, "mean_accuracy": mean,
             "mean_majority_baseline": round(float(np.mean(
                 [f["majority_baseline"] for f in folds])), 4),
-            "selected_alpha": selected}
+            "selected_alpha": selected,
+            "quality_gate_threshold": select_threshold(conf, correct.astype(bool))}
 
 
 # Rôle : retirer ce qui distingue un participant d'un autre (rythme cardiaque
@@ -1241,7 +1288,11 @@ def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
 # Méthode : prédictions ridge, décisions et statuts des règles ; pour la
 # valence, scores HIGH continus et métriques par sujet calculées avec le
 # p_train DE CE PLI : le point de fonctionnement ne voit que son propre train.
-def fold_outputs(fit: dict, train: list[dict], test: list[dict]) -> dict:
+# La porte qualité lit les valeurs BRUTES (raw_test) et le seuil appris en
+# validation ; chaque abstention (règles, porte) reçoit son comparateur
+# « ridge le plus confiant à couverture égale », calculé dans le pli.
+def fold_outputs(fit: dict, train: list[dict], test: list[dict],
+                 raw_test: list[dict]) -> dict:
     out = {"y": [r["label"] for r in test],
            "majority": [Counter(r["label"] for r in train).most_common(1)[0][0]] * len(test)}
     for name in ("eeg", "multi"):
@@ -1250,6 +1301,18 @@ def fold_outputs(fit: dict, train: list[dict], test: list[dict]) -> dict:
     for name, ruled in fit["ruled"].items():
         out[f"rules_{name}"] = [d["decision"] for d in ruled]
         out[f"status_{name}"] = [d["status"] for d in ruled]
+    multi, multi_labels = fit["multi"]
+    threshold = fit["cv"]["quality_gate_threshold"]["threshold"]
+    out["gate_decisions"] = [reason_prediction(multi[j], multi_labels, raw_test[j], threshold)
+                             for j in range(len(test))]
+    out["gate"] = [d["final_decision"] for d in out["gate_decisions"]]
+    conf = multi.max(axis=1)
+    correct = np.asarray([p == t for p, t in zip(out["multi"], out["y"])])
+    decided = {"rules_raw": [s == "SUPPORTED" for s in out["status_raw"]],
+               "rules_stable": [s == "SUPPORTED" for s in out["status_stable"]],
+               "gate": [d != "ABSTAIN" for d in out["gate"]]}
+    for name, mask in decided.items():
+        out[f"confmatch_{name}"] = confidence_at_coverage(conf, correct, int(sum(mask)))
     if TARGET == "valence":
         people = sorted(set(r["participant"] for r in train))
         p_train = float(np.mean([np.mean([r["label"] == "high" for r in train
@@ -1282,6 +1345,15 @@ def summarize(outs: list[dict]) -> tuple[dict, dict]:
         headline[f"coverage_rules_{name}"] = round(len(decided) / len(y), 4)
         headline[f"accuracy_on_decided_rules_{name}"] = (
             accuracy(*zip(*decided)) if decided else None)
+    gate = cat("gate")
+    accepted = [(d, t) for d, t in zip(gate, y) if d != "ABSTAIN"]
+    headline["coverage_gate"] = round(len(accepted) / len(y), 4)
+    headline["accuracy_on_decided_gate"] = accuracy(*zip(*accepted)) if accepted else None
+    # Comparateur V30.2 : ridge le plus confiant, même nombre d'essais décidés.
+    for name in ("rules_raw", "rules_stable", "gate"):
+        hits = cat(f"confmatch_{name}")
+        headline[f"accuracy_confidence_at_coverage_{name}"] = (
+            round(float(np.mean(hits)), 4) if hits else None)
     subjects = {}
     if TARGET == "valence":
         for o in outs:
@@ -1293,8 +1365,10 @@ def summarize(outs: list[dict]) -> tuple[dict, dict]:
     return headline, subjects
 
 
-# Rôle : entraîner et évaluer chaque pli indépendamment.
-def evaluate_splits(scaled: list[dict], splits: list, verbose: bool = True) -> list:
+# Rôle : entraîner et évaluer chaque pli indépendamment ; raw = valeurs
+# brutes, mêmes lignes que scaled, lues par la seule porte qualité.
+def evaluate_splits(scaled: list[dict], splits: list, raw: list[dict],
+                    verbose: bool = True) -> list:
     results = []
     for k, (ids_train, ids_test) in enumerate(splits):
         train, test = [scaled[i] for i in ids_train], [scaled[i] for i in ids_test]
@@ -1302,7 +1376,8 @@ def evaluate_splits(scaled: list[dict], splits: list, verbose: bool = True) -> l
             print(f"[PLI {k + 1}/{len(splits)}] test = "
                   f"{sorted(set(r['participant'] for r in test))}", flush=True)
         fit = fit_and_predict(train, test, [int(i) + 2 for i in ids_train], verbose)
-        results.append((fit, train, test, fold_outputs(fit, train, test)))
+        results.append((fit, train, test,
+                        fold_outputs(fit, train, test, [raw[i] for i in ids_test])))
     return results
 
 
@@ -1311,7 +1386,8 @@ def evaluate_splits(scaled: list[dict], splits: list, verbose: bool = True) -> l
 # proportions de classes sont conservées), puis on refait tous les plis :
 # validation croisée, ridge, règles et raisonnement, mêmes découpages. Par
 # métrique : p = (1 + #{nul >= observé}) / (1 + B), B = réplicats définis.
-def permutation_test(scaled: list[dict], splits: list, observed: dict) -> dict:
+def permutation_test(scaled: list[dict], splits: list, observed: dict,
+                     raw: list[dict]) -> dict:
     rng = np.random.default_rng(SEED + 1)
     groups = {}
     for i, r in enumerate(scaled):
@@ -1332,7 +1408,7 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict) -> dict:
             for i, lab in zip(idx, rng.permutation([labels[i] for i in idx])):
                 labels[i] = str(lab)
         rows = [dict(r, label=lab) for r, lab in zip(scaled, labels)]
-        headline, _ = summarize([o for *_, o in evaluate_splits(rows, splits, verbose=False)])
+        headline, _ = summarize([o for *_, o in evaluate_splits(rows, splits, raw, verbose=False)])
         for k in keys:
             if headline.get(k) is not None:
                 null[k].append(headline[k])
@@ -1359,13 +1435,13 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict) -> dict:
 # L'accuracy conditionnelle ne remplace JAMAIS l'accuracy totale.
 def supervised_experiment(rows: list[dict], scaled: list[dict]) -> tuple:
     splits = participant_folds(rows) if FOLDS else [participant_split(rows)]
-    results = evaluate_splits(scaled, splits)
+    results = evaluate_splits(scaled, splits, rows)
     headline, subjects = summarize([o for *_, o in results])
     trace, predictions, folds = [], [], []
-    for k, ((_, ids_test), (fit, train, test, out)) in enumerate(zip(splits, results)):
+    for k, (fit, train, test, out) in enumerate(results):
         (eeg, eeg_labels), (multi, multi_labels) = fit["eeg"], fit["multi"]
         for j, row in enumerate(test):
-            decision = reason_prediction(multi[j], multi_labels, rows[ids_test[j]])
+            decision = out["gate_decisions"][j]
             pred = {"fold": k, "participant": row["participant"], "recording": row["recording"],
                     "marker": row["marker"], "true_label": row["label"],
                     "eeg_only_prediction": eeg_labels[int(np.argmax(eeg[j]))],
@@ -1400,8 +1476,8 @@ def supervised_experiment(rows: list[dict], scaled: list[dict]) -> tuple:
                              "status_counts": dict(Counter(d["status"] for d in fit["ruled"][name]))}
                       for name, kb in fit["kb"].items()},
             **({"p_train": out["p_train"]} if TARGET == "valence" else {}),
+            "quality_gate_threshold": fit["cv"]["quality_gate_threshold"],
             "cross_validation": fit["cv"]})
-    accepted = [p for p in predictions if p["final_decision"] != "ABSTAIN"]
     metrics = {
         "status": "EVALUATED_ON_HELD_OUT_PARTICIPANTS",
         "target": TARGET,
@@ -1414,11 +1490,7 @@ def supervised_experiment(rows: list[dict], scaled: list[dict]) -> tuple:
         "test_trials": len(predictions),
         "test_class_counts": dict(Counter(p["true_label"] for p in predictions)),
         "headline": headline,
-        "noesis_quality_gate": {
-            "coverage": round(len(accepted) / len(predictions), 4),
-            "accuracy_on_accepted": (accuracy([p["final_decision"] for p in accepted],
-                                              [p["true_label"] for p in accepted])
-                                     if accepted else None)},
+        "channel_screen": CHANNEL_SCREEN,
         "folds": folds,
         "caveat": ("Hold-out par participant ; normalisation par sujet transductive sans "
                    "label ; vidéos potentiellement vues au train et au test ; scores ridge "
@@ -1429,7 +1501,7 @@ def supervised_experiment(rows: list[dict], scaled: list[dict]) -> tuple:
                                       "p_train_by_fold": [f["p_train"] for f in folds]}
         metrics["per_subject"] = subjects
     if PERMUTATIONS:
-        metrics["permutation_test"] = permutation_test(scaled, splits, headline)
+        metrics["permutation_test"] = permutation_test(scaled, splits, headline, rows)
     knowledge = {name: [fit["kb"][name] for fit, *_ in results] for name in ("raw", "stable")}
     return predictions, metrics, trace, knowledge
 
@@ -1565,11 +1637,22 @@ def self_test() -> None:
         fake[i]["participant"] for i in te)
     quality = reason_signal_quality(features)
     assert quality["logical_status"] == "IN", quality
-    ok = reason_prediction(np.asarray([.75, .25]), ["joy", "sadness"], features)
+    ok = reason_prediction(np.asarray([.75, .25]), ["joy", "sadness"], features, .6)
     assert ok["final_decision"] == "joy", ok
     poor = dict(features, eeg_bad_channel_fraction=.9)
-    bad = reason_prediction(np.asarray([.75, .25]), ["joy", "sadness"], poor)
-    assert bad["final_decision"] == "ABSTAIN", bad
+    bad = reason_prediction(np.asarray([.75, .25]), ["joy", "sadness"], poor, .6)
+    assert bad["final_decision"] == "ABSTAIN" and bad["why"] == "POOR_QUALITY", bad
+    unsure = reason_prediction(np.asarray([.75, .25]), ["joy", "sadness"], features, .8)
+    assert unsure["final_decision"] == "ABSTAIN" and unsure["why"] == "LOW_SCORE", unsure
+    # Idées V30.2 : seuil appris en validation (couverture minimale respectée,
+    # meilleure accuracy) et comparateur « plus confiant à couverture égale ».
+    conf = np.asarray([.9, .8, .7, .6, .55, .52, .51, .5, .5, .5])
+    right = np.asarray([1, 1, 1, 0, 1, 0, 0, 1, 0, 0], bool)
+    gate = select_threshold(conf, right, min_coverage=.3)
+    assert gate["threshold"] == .7 and gate["validation_accuracy"] == 1.0, gate
+    assert select_threshold(conf, right, min_coverage=1.1)["threshold"] == 1.0
+    assert confidence_at_coverage(conf, right, 3) == [True, True, True]
+    assert confidence_at_coverage(conf, right, 0) == []
     # GSR brut en µV étiqueté "uS" (cas du sample/) : conductance plausible.
     gsr = physiological_features({"gsr": (np.full(500, -1.88e6), 1000.0, "uS")})
     assert 0 < gsr["gsr_median_us"] < 100, gsr
