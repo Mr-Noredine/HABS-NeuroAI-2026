@@ -2069,11 +2069,137 @@ def supervised_experiment(rows: list[dict], scaled: list[dict],
         metrics["operating_point"] = {"rule": "HIGH si centile intra-sujet > 1 - p_train du pli",
                                       "p_train_by_fold": [f["p_train"] for f in folds]}
         metrics["per_subject"] = subjects
+    if TARGET == "arousal" and os.getenv("HABS_FAILURES", "1") == "1":
+        # Critère principal de la famille « temps réel » (fixé le 2026-11-04).
+        metrics["sensor_failure"] = failure_experiment(rows, splits)
     if PERMUTATIONS:
         metrics["permutation_test"] = permutation_test(scaled, splits, headline, rows, cache=cache)
     knowledge = {name: [fit["kb"][name] for fit, *_ in results] for name in ("raw", "stable")}
     knowledge["epistemic"] = [fit["epistemic"][0] for fit, *_ in results]
     return predictions, metrics, trace, knowledge
+
+
+# ---------------------------------------------------------------------------
+# Famille « temps réel » : continuer à décider quand un capteur lâche.
+# ---------------------------------------------------------------------------
+FAILURE_LEVELS = (0.0, .25, .5, .75, 1.0)
+FAILURE_SEEDS = 5
+
+
+# Rôle : panne de capteur simulée sur un essai, au niveau des caractéristiques.
+# GSR débranché = signal collé à la butée basse de la calibration (1 000 kΩ,
+# soit 1,0 µS), exactement ce qu'enregistre le capteur de P026 : médiane 1,0,
+# écart-type 0, pente 0 -> simulation EXACTE (un signal constant donne ces
+# valeurs). ECG perdu = aucun battement détecté : caractéristiques absentes.
+def inject_failure(row: dict, kind: str) -> dict:
+    out = dict(row)
+    if kind == "gsr_disconnected":
+        out.update(gsr_median_us=1.0, gsr_std_us=0.0, gsr_slope_us_s=0.0)
+    elif kind == "ecg_lost":
+        out.update(ecg_bpm=float("nan"), ecg_rr_variability=float("nan"))
+    return out
+
+
+# Rôle : règles dont une prémisse lit un capteur jugé non fiable (à saper).
+def rules_on_unreliable(knowledge: dict, reliable: dict) -> set[str]:
+    modality = {f: m for m, fs in MODALITY_FEATURES.items() for f in fs}
+    return {r["id"] for r in knowledge["rules"]
+            if any(not reliable[modality.get(c["field"], "eeg")] for c in r["conditions"])}
+
+
+# Rôle : expérience de pannes (critère principal « temps réel »).
+# Méthode : modèles appris sur des participants PROPRES ; pannes injectées sur
+# une fraction des essais de TEST de chaque participant (graines fixes), puis
+# normalisation par sujet recalculée (la panne contamine aussi les médianes,
+# comme en vrai). Systèmes : ridge multimodal aveugle ; ridge avec imputation
+# (caractéristiques d'un capteur non fiable -> absentes -> médiane du train) ;
+# théorie experte NOESIS avec sape des règles du capteur non fiable ; même
+# théorie sans sape (ablation). Balanced accuracy et AUC moyennes par sujet ;
+# critère : dégradation 0 % -> 50 % de NOESIS <= 2 pts ET inférieure d'au
+# moins 3 pts à celle du ridge aveugle, IC 95 % par bootstrap sur les sujets.
+def failure_experiment(raw_rows: list[dict], splits: list,
+                       kinds: tuple = ("gsr_disconnected", "ecg_lost")) -> dict:
+    norm = normalize_by_participant if NORMALIZE == "participant" else (lambda r: [dict(x) for x in r])
+    clean = norm(raw_rows)
+    systems = ("ridge_blind", "ridge_imputed", "noesis_sapping", "noesis_no_sapping")
+    prepared = []
+    for ids_train, ids_test in splits:      # alpha et prior appris une fois, sur le train propre
+        train = [clean[i] for i in ids_train]
+        cv = cross_validate(train, verbose=False)
+        people = sorted(set(r["participant"] for r in train))
+        p_train = float(np.mean([np.mean([r["label"] == "high" for r in train if r["participant"] == p])
+                                 for p in people]))
+        prior = float(np.mean([r["label"] == "high" for r in train]))
+        prepared.append((train, ids_test, cv["selected_alpha"]["multi"], p_train, prior))
+    report = {"protocol": "train propre ; pannes sur les essais de test ; 5 graines ; "
+                          "normalisation par sujet recalculée après panne", "kinds": {}}
+    for kind in kinds:
+        per_level = {}
+        for level in FAILURE_LEVELS:
+            seeds = 1 if level in (0.0, 1.0) else FAILURE_SEEDS
+            ba = {s: {} for s in systems}
+            auc = {s: {} for s in systems}
+            detected = []
+            for seed in range(seeds):
+                rng = np.random.default_rng(SEED + 1000 + seed)
+                broken = [dict(r) for r in raw_rows]
+                hit = np.zeros(len(raw_rows), bool)
+                for person in sorted({r["participant"] for r in raw_rows}):
+                    idx = [i for i, r in enumerate(raw_rows) if r["participant"] == person]
+                    chosen = rng.choice(idx, int(round(level * len(idx))), replace=False) if idx else []
+                    hit[list(chosen)] = True
+                for i in np.flatnonzero(hit):
+                    broken[i] = inject_failure(raw_rows[i], kind)
+                for train, ids_test, alpha, p_train, prior in prepared:
+                    test_raw = [broken[i] for i in ids_test]
+                    test = norm(test_raw)
+                    reliable = [sensor_reliability(r, None) for r in test_raw]
+                    detected += [not rel["gsr" if kind.startswith("gsr") else "ecg"]
+                                 for rel, i in zip(reliable, ids_test) if hit[i]]
+                    xtr, ytr = feature_matrix(train, ALL_FEATURES), [r["label"] for r in train]
+                    xte = feature_matrix(test, ALL_FEATURES)
+                    s, lab = ridge_arrays(xtr, ytr, xte, alpha)
+                    scores = {"ridge_blind": s[:, lab.index("high")]}
+                    masked = xte.copy()
+                    for j, rel in enumerate(reliable):
+                        for c, f in enumerate(ALL_FEATURES):
+                            m = next(k for k, fs in MODALITY_FEATURES.items() if f in fs)
+                            if not rel[m]:
+                                masked[j, c] = np.nan
+                    s, lab = ridge_arrays(xtr, ytr, masked, alpha)
+                    scores["ridge_imputed"] = s[:, lab.index("high")]
+                    scores["noesis_sapping"] = np.asarray([rule_score(reason_with_rules(
+                        EXPERT_AROUSAL, r, sapped=rules_on_unreliable(EXPERT_AROUSAL, rel)), prior)
+                        for r, rel in zip(test, reliable)])
+                    scores["noesis_no_sapping"] = np.asarray([rule_score(reason_with_rules(
+                        EXPERT_AROUSAL, r), prior) for r in test])
+                    for name, sc in scores.items():
+                        for person, v in subject_metrics(test, sc, p_train)["per_subject"].items():
+                            ba[name].setdefault(person, []).append(v["ba"])
+                            auc[name].setdefault(person, []).append(v["auc"])
+            per_level[level] = {"ba": {s: {p: float(np.mean(v)) for p, v in ba[s].items()} for s in systems},
+                                "auc": {s: {p: float(np.mean(v)) for p, v in auc[s].items()} for s in systems},
+                                "failure_detected": round(float(np.mean(detected)), 4) if detected else None}
+        people = sorted(per_level[0.0]["ba"]["ridge_blind"])
+        mean = lambda lv, metric, s: round(float(np.mean([per_level[lv][metric][s][p] for p in people])), 4)
+        drop = {s: np.asarray([per_level[0.0]["ba"][s][p] - per_level[.5]["ba"][s][p] for p in people])
+                for s in systems}
+        gap = drop["ridge_blind"] - drop["noesis_sapping"]
+        boot = np.random.default_rng(SEED + 7).integers(0, len(people), (2000, len(people)))
+        ci = lambda x: [round(float(q), 4) for q in np.quantile(x[boot].mean(axis=1), [.025, .975])]
+        report["kinds"][kind] = {
+            "mean_subject_ba": {s: {str(lv): mean(lv, "ba", s) for lv in FAILURE_LEVELS} for s in systems},
+            "mean_subject_auc": {s: {str(lv): mean(lv, "auc", s) for lv in FAILURE_LEVELS} for s in systems},
+            "failure_detected_fraction": {str(lv): per_level[lv]["failure_detected"] for lv in FAILURE_LEVELS},
+            "ba_drop_0_to_50": {s: round(float(drop[s].mean()), 4) for s in systems},
+            "noesis_drop_ci95": ci(drop["noesis_sapping"]),
+            "ridge_minus_noesis_drop": round(float(gap.mean()), 4), "ridge_minus_noesis_drop_ci95": ci(gap),
+            "criterion_point": bool(drop["noesis_sapping"].mean() <= .02 and gap.mean() >= .03),
+            "criterion_ci": bool(ci(drop["noesis_sapping"])[1] <= .02 and ci(gap)[0] >= .03)}
+        print(f"[PANNES {kind}] BA 0→50 % : " + ", ".join(
+            f"{s} {report['kinds'][kind]['ba_drop_0_to_50'][s]:+.4f}" for s in systems)
+            + f" | critère (point) {report['kinds'][kind]['criterion_point']}", flush=True)
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -2481,11 +2607,17 @@ def self_test() -> None:
     no_gsr = dict(allok, gsr=False)
     q = modal_quorum(vote("high", "high", "low", "high"), no_gsr)
     assert q["decision"] == "high" and q["undermined_rules"] == ["gsr:low"], q
+    # Pannes : un GSR débranché est détecté et seules les règles GSR sont sapées.
+    dead = inject_failure(good, "gsr_disconnected")
+    rel = sensor_reliability(dead, None)
+    assert not rel["gsr"] and rel["ecg"] and rel["eeg"], rel
+    assert rules_on_unreliable(EXPERT_AROUSAL, rel) == {"E_gsr_rise", "E_gsr_fall"}
+    assert not sensor_reliability(inject_failure(good, "ecg_lost"), None)["ecg"]
     print("SELF-TEST OK : EEG spectral, NOESIS point fixe/méta-attaque, "
           "hold-out participant, refus qualité, unité GSR, règles + exceptions, "
           "normalisation robuste, stabilité inter-sujets, AUC et lecture v27, plis, "
           "gradient U2 = différences finies, priorités composées, sape épistémique, "
-          "quorum de capteurs.")
+          "quorum de capteurs, pannes de capteurs.")
 
 
 # Rôle : autoriser le test Python direct sans contourner l'interface HABS.
