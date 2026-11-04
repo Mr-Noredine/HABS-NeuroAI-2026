@@ -53,6 +53,7 @@ import itertools
 import json
 import os
 import re
+import time
 import warnings
 from collections import Counter
 from pathlib import Path
@@ -109,6 +110,10 @@ STABILITY = {"min_subject_fraction": .25, "min_subject_floor": 5,
              "min_jackknife_fraction": .70}
 # Test par permutation (labels mélangés dans chaque participant) ; 0 = off.
 PERMUTATIONS = max(0, int(os.getenv("HABS_PERMUTATIONS", "200")))
+# Budget de temps total : les jobs GPU sont coupés à 1 h et les résultats ne
+# sont écrits qu'à la fin ; au-delà de 45 min, on arrête les permutations.
+START = time.monotonic()
+TIME_BUDGET_S = float(os.getenv("HABS_TIME_BUDGET_S", "2700"))
 # Validation croisée par participant en K plis (chaque sujet testé une fois) ;
 # 0 ou 1 = un seul découpage (HABS_TEST_PARTICIPANTS ou 25 % aléatoires).
 FOLDS = int(os.getenv("HABS_FOLDS", "4"))
@@ -1314,7 +1319,14 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict) -> dict:
     keys = [k for k, v in observed.items()
             if v is not None and not k.startswith("coverage") and k != "accuracy_majority"]
     null = {k: [] for k in keys}
+    done = 0
     for b in range(PERMUTATIONS):
+        # Arrêt sur le TEMPS écoulé, jamais sur les résultats : les réplicats
+        # restent indépendants et le p calculé sur ceux réalisés reste valide.
+        if time.monotonic() - START > TIME_BUDGET_S:
+            print(f"[PERMUTATIONS] budget de {TIME_BUDGET_S:.0f} s atteint après {b} réplicats",
+                  flush=True)
+            break
         labels = [r["label"] for r in scaled]
         for idx in groups.values():
             for i, lab in zip(idx, rng.permutation([labels[i] for i in idx])):
@@ -1324,9 +1336,10 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict) -> dict:
         for k in keys:
             if headline.get(k) is not None:
                 null[k].append(headline[k])
+        done = b + 1
         if (b + 1) % 10 == 0 or b + 1 == PERMUTATIONS:
             print(f"[PERMUTATIONS] {b + 1}/{PERMUTATIONS}", flush=True)
-    return {"replicates": PERMUTATIONS,
+    return {"replicates": done, "requested_replicates": PERMUTATIONS,
             "scheme": "labels permutés dans chaque participant, tous les plis refaits",
             "metrics": {k: {"observed": observed[k],
                             "null_mean": round(float(np.mean(v)), 4) if v else None,
