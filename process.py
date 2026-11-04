@@ -749,7 +749,7 @@ def index_labels(path: Path) -> dict:
 # conversion session -> segment, lecture de 6 s par essai, extraction EEG et
 # physiologie sans regarder l'étiquette. Maximum : 12 sujets x 18 essais par
 # défaut; ces limites se changent via les variables HABS_MAX_*.
-def collect_labeled(data_dir: Path, labels: dict) -> list[dict]:
+def collect_labeled(data_dir: Path, labels: dict, timing: dict | None = None) -> list[dict]:
     import pyedflib
 
     if not labels:
@@ -775,6 +775,7 @@ def collect_labeled(data_dir: Path, labels: dict) -> list[dict]:
         if not matches:
             continue
         print(f"[TRAIN] {bdf.name} : {len(matches)} essais notés appariés")
+        started, before = time.monotonic(), len(rows)
         try:
             with pyedflib.EdfReader(str(bdf)) as reader:
                 layout = sensor_layout(bdf, reader)
@@ -797,6 +798,11 @@ def collect_labeled(data_dir: Path, labels: dict) -> list[dict]:
                         print(f"  [SKIP essai] {exc}")
         except (OSError, ValueError, FileNotFoundError) as exc:
             print(f"  [SKIP session] {exc}")
+        if timing is not None:      # chronométrage (dimensionnement des jobs GPU)
+            entry = timing.setdefault(participant, {"seconds": 0.0, "trials": 0, "recordings": 0})
+            entry["seconds"] += time.monotonic() - started
+            entry["trials"] += len(rows) - before
+            entry["recordings"] += 1
     return rows
 
 
@@ -2273,6 +2279,21 @@ def permutation_workers() -> int:
     return max(1, min(cpus - 1, 8, by_memory))
 
 
+def machine_profile() -> dict:
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = None
+    try:
+        with open("/proc/meminfo") as f:
+            mem = {line.split(":")[0]: int(line.split()[1]) // 1024 for line in f
+                   if line.startswith(("MemTotal", "MemAvailable"))}
+    except (OSError, ValueError):
+        mem = {}
+    return {"cpus_allocated": cpus, "cpu_count": os.cpu_count(), "workers_auto": permutation_workers(),
+            "mem_total_mb": mem.get("MemTotal"), "mem_available_mb": mem.get("MemAvailable")}
+
+
 # État partagé avec les processus de permutation (hérité par fork).
 _PERM_STATE: dict = {}
 
@@ -2361,6 +2382,7 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict,
 def supervised_experiment(rows: list[dict], scaled: list[dict],
                           artefacts: list[dict] | None = None,
                           artefacts_raw: list[dict] | None = None) -> tuple:
+    started = time.monotonic()
     splits = participant_folds(rows) if FOLDS else [participant_split(rows)]
     cache = {}
     results = evaluate_splits(scaled, splits, rows, artefacts=artefacts, cache=cache)
@@ -2450,13 +2472,18 @@ def supervised_experiment(rows: list[dict], scaled: list[dict],
         metrics["operating_point"] = {"rule": "HIGH si centile intra-sujet > 1 - p_train du pli",
                                       "p_train_by_fold": [f["p_train"] for f in folds]}
         metrics["per_subject"] = subjects
+    metrics["timing"] = {"evaluation_s": round(time.monotonic() - started, 1)}
     if TARGET == "arousal" and os.getenv("HABS_FAILURES", "1") == "1":
         # Critère principal de la famille « temps réel » (fixé le 2026-11-04).
+        clock = time.monotonic()
         metrics["sensor_failure"] = failure_experiment(
             rows, splits, artefacts_raw=artefacts_raw,
             epistemic_kbs=[cache[k][0] for k in range(len(splits))] if EPISTEMIC else None)
+        metrics["timing"]["failure_experiment_s"] = round(time.monotonic() - clock, 1)
     if PERMUTATIONS:
+        clock = time.monotonic()
         metrics["permutation_test"] = permutation_test(scaled, splits, headline, rows, cache=cache)
+        metrics["timing"]["permutations_s"] = round(time.monotonic() - clock, 1)
     knowledge = {name: [fit["kb"][name] for fit, *_ in results] for name in ("raw", "stable")}
     knowledge["epistemic"] = [fit["epistemic"][0] for fit, *_ in results]
     return predictions, metrics, trace, knowledge
@@ -2772,7 +2799,17 @@ def process(data_dir: Path, out_dir: Path) -> None:
         raise FileNotFoundError(f"Répertoire des données introuvable : {data_dir}")
     print("[HABS] Pipeline single-file multimodal + raisonnement NOESIS")
     print(f"[HABS] Racine={data_dir}, sortie={out_dir}")
+    # Chronométrage par étape et par participant, écrit dans metrics.json :
+    # sert à dimensionner les jobs GPU (limite d'une heure) avant l'étape 4.
+    timing, clock = {}, time.monotonic()
+
+    def lap(name: str) -> None:
+        nonlocal clock
+        now = time.monotonic()
+        timing[f"{name}_s"] = round(now - clock, 1)
+        clock = now
     demo = explore_unlabeled(data_dir)
+    lap("demo")
     print(f"[DEMO] {len(demo)} fenêtres descriptives")
 
     # Hugging Face livre labels_train.csv ; DATASET.md annonce labels.csv dans
@@ -2782,7 +2819,16 @@ def process(data_dir: Path, out_dir: Path) -> None:
                        if (data_dir / n).is_file()), None)
     print(f"[LABELS] fichier : {label_path.name if label_path else 'AUCUN'}")
     labels = index_labels(label_path) if label_path else {}
-    rated = collect_labeled(data_dir, labels)
+    per_participant = {}
+    rated = collect_labeled(data_dir, labels, per_participant)
+    lap("extraction")
+    if per_participant:
+        secs = [v["seconds"] for v in per_participant.values()]
+        timing["extraction_per_participant"] = {
+            "participants": len(secs), "trials": sum(v["trials"] for v in per_participant.values()),
+            "mean_s": round(float(np.mean(secs)), 2), "median_s": round(float(np.median(secs)), 2),
+            "max_s": round(float(np.max(secs)), 2),
+            "by_participant": {k: {**v, "seconds": round(v["seconds"], 2)} for k, v in per_participant.items()}}
     pd.DataFrame(rated, columns=["participant", "recording", "marker", "video", "label",
                                  "rating_valence", "rating_arousal", *TABLE_FEATURES]).to_csv(
         out_dir / "rated_features.tsv", sep="\t", index=False)
@@ -2811,6 +2857,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
                 report["label_theory"], ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
         except (ValueError, np.linalg.LinAlgError) as exc:
             report["label_theory"] = {"status": "FAILED", "reason": str(exc)}
+        lap("label_theory")
     # Le sample déclenche déjà le raisonneur, même sans classification d'émotions.
     trace = []
     for row in demo:
@@ -2837,9 +2884,11 @@ def process(data_dir: Path, out_dir: Path) -> None:
             pd.DataFrame(artefacts, columns=columns).to_csv(
                 out_dir / "artefact_features_zscore.tsv", sep="\t", index=False)
         report["artefact_windows"] = len(artefacts)
+        lap("artefacts")
         try:
             predictions, result, prediction_trace, knowledge = supervised_experiment(
                 labeled, scaled, artefacts, artefacts_raw)
+            lap("analysis")
             trace.extend(prediction_trace)
             report["evaluation"] = result
             pd.DataFrame(predictions).to_csv(out_dir / "predictions.tsv",
@@ -2880,6 +2929,14 @@ def process(data_dir: Path, out_dir: Path) -> None:
     with (out_dir / "reasoning.jsonl").open("w", encoding="utf-8") as f:
         for entry in trace:
             f.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
+    lap("writing")
+    timing["total_s"] = round(time.monotonic() - START, 1)
+    report["timing"] = timing
+    report["machine"] = machine_profile()
+    print(f"[TEMPS] { {k: v for k, v in timing.items() if k != 'extraction_per_participant'} } | "
+          f"extraction par participant : "
+          f"{ {k: v for k, v in timing.get('extraction_per_participant', {}).items() if k != 'by_participant'} } "
+          f"| machine {report['machine']}", flush=True)
     (out_dir / "metrics.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False),
         encoding="utf-8")
