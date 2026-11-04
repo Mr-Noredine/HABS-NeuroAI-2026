@@ -78,12 +78,40 @@ MAX_TRIALS = max(1, int(os.getenv("HABS_MAX_TRIALS", "100")))
 SOURCE = os.getenv("HABS_SOURCE", "PREPROCESSED").strip().upper()
 if SOURCE not in ("CURATED", "PREPROCESSED"):
     raise ValueError(f"HABS_SOURCE inconnu : {SOURCE!r} (CURATED ou PREPROCESSED)")
-# Cible apprise : "emotion" (12 classes, final_emotion_label) ou "valence"
-# (haute / basse d'après rating_valence, note 5 exclue).
+# Cible apprise : "emotion" (12 classes, final_emotion_label), "valence" ou
+# "arousal" (haute / basse d'après rating_valence / rating_arousal, note 5 exclue).
 TARGET = os.getenv("HABS_TARGET", "valence").strip().lower()
-if TARGET not in ("emotion", "valence"):
-    raise ValueError(f"HABS_TARGET inconnu : {TARGET!r} (emotion ou valence)")
+BINARY = TARGET in ("valence", "arousal")
+if TARGET not in ("emotion", "valence", "arousal"):
+    raise ValueError(f"HABS_TARGET inconnu : {TARGET!r} (emotion, valence ou arousal)")
 VALENCE_MIDPOINT = 5.0
+# Théorie EXPERTE de l'arousal, fixée AVANT toute évaluation et jamais ajustée
+# (zero-shot : aucun entraînement). Seuils en écarts robustes intra-sujet.
+# Corrélats physiologiques classiques : montée de conductance cutanée (réponse
+# électrodermale sympathique), accélération cardiaque, désynchronisation alpha
+# postérieure -> HIGH ; conductance décroissante, ou cœur lent avec alpha
+# élevé (relaxation) -> LOW. En conflit, l'électrodermal, marqueur le plus
+# spécifique du sympathique, prime sur le cardiaque (aussi sensible à la
+# décélération d'orientation) et sur l'EEG. Poids fixés pour la lecture v27.
+EXPERT_AROUSAL = {
+    "rules": [
+        {"id": "E_gsr_rise", "conclusion": "high", "quality": {"weight": 1.0},
+         "conditions": [{"field": "gsr_slope_us_s", "op": "gt", "value": 0.5}]},
+        {"id": "E_hr_up", "conclusion": "high", "quality": {"weight": 0.7},
+         "conditions": [{"field": "ecg_bpm", "op": "gt", "value": 0.5}]},
+        {"id": "E_alpha_down", "conclusion": "high", "quality": {"weight": 0.5},
+         "conditions": [{"field": "eeg_alpha_posterior", "op": "lte", "value": -0.5}]},
+        {"id": "E_gsr_fall", "conclusion": "low", "quality": {"weight": 1.0},
+         "conditions": [{"field": "gsr_slope_us_s", "op": "lte", "value": -0.5}]},
+        {"id": "E_relax", "conclusion": "low", "quality": {"weight": 0.7},
+         "conditions": [{"field": "ecg_bpm", "op": "lte", "value": -0.5},
+                        {"field": "eeg_alpha_posterior", "op": "gt", "value": 0.5}]}],
+    "priorities": [
+        {"id": f"P_{s}_OVER_{w}", "stronger": s, "weaker": w, "conditions": [],
+         "source": {"type": "expert: electrodermal > cardiac > EEG"}}
+        for s, w in (("E_gsr_rise", "E_relax"), ("E_gsr_fall", "E_hr_up"),
+                     ("E_gsr_fall", "E_alpha_down"))],
+    "conflict_groups": [["high", "low"]]}
 # Normalisation des caractéristiques avant modèles et règles : "participant"
 # (z-score intra-participant) ou "none" (valeurs brutes, résultats d'origine).
 NORMALIZE = os.getenv("HABS_NORMALIZE", "participant").strip().lower()
@@ -531,8 +559,8 @@ def explore_unlabeled(data_dir: Path) -> list[dict]:
 # binarisée (TARGET=valence) : "high" si > 5, "low" si < 5 ; la note 5, milieu
 # neutre de l'échelle 1-9, est exclue plutôt qu'attribuée arbitrairement.
 def target_label(row: dict) -> str | None:
-    if TARGET == "valence":
-        v = pd.to_numeric(row.get("rating_valence"), errors="coerce")
+    if BINARY:
+        v = pd.to_numeric(row.get(f"rating_{TARGET}"), errors="coerce")
         if pd.isna(v) or v == VALENCE_MIDPOINT:
             return None
         return "high" if v > VALENCE_MIDPOINT else "low"
@@ -544,7 +572,7 @@ def index_labels(path: Path) -> dict:
         return {}
     df = pd.read_csv(path, na_values=["TESTSUBJECT"], low_memory=False)
     required = {"participant_id", "day", "video", "start_marker",
-                "final_emotion_label"} | ({"rating_valence"} if TARGET == "valence" else set())
+                "final_emotion_label"} | ({f"rating_{TARGET}"} if BINARY else set())
     if not required.issubset(df.columns):
         print("[LABELS] colonnes obligatoires absentes")
         return {}
@@ -1572,6 +1600,9 @@ def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
     if EPISTEMIC:
         ruled["stable_epistemic"] = [reason_with_rules(kb["stable"], r, b)
                                      for r, b in zip(test, beliefs)]
+    if TARGET == "arousal":
+        # Théorie experte zero-shot : rien n'est appris, le train n'est pas lu.
+        ruled["expert"] = [reason_with_rules(EXPERT_AROUSAL, r) for r in test]
     learned = train_priorities(kb["stable"], train) if LEARN_PRIORITIES else None
     if learned is not None:
         decided = [decide_with_priorities(kb["stable"], learned, r) for r in test]
@@ -1619,7 +1650,7 @@ def fold_outputs(fit: dict, train: list[dict], test: list[dict],
         out[f"confmatch_{name}"] = confidence_at_coverage(conf, correct, int(sum(mask)))
     # Part des essais émotionnels jugés contaminés par les règles épistémiques.
     out["beliefs"] = fit["beliefs"]
-    if TARGET == "valence":
+    if BINARY:
         people = sorted(set(r["participant"] for r in train))
         p_train = float(np.mean([np.mean([r["label"] == "high" for r in train
                                           if r["participant"] == p]) for p in people]))
@@ -1667,7 +1698,7 @@ def summarize(outs: list[dict]) -> tuple[dict, dict]:
     beliefs = cat("beliefs")
     headline["epistemic_flagged_fraction"] = round(float(np.mean([b is not None for b in beliefs])), 4)
     subjects = {}
-    if TARGET == "valence":
+    if BINARY:
         for o in outs:
             for name, per in o["subjects"].items():
                 subjects.setdefault(name, {}).update(per)
@@ -1846,7 +1877,7 @@ def supervised_experiment(rows: list[dict], scaled: list[dict],
                 "bt_utility_by_rule": {r["id"]: round(float(t), 4) for r, t in
                                        zip(fit["kb"]["stable"]["rules"], fit["learned"]["bt_theta"])}}}
                if fit["learned"] else {}),
-            **({"p_train": out["p_train"]} if TARGET == "valence" else {}),
+            **({"p_train": out["p_train"]} if BINARY else {}),
             "quality_gate_threshold": fit["cv"]["quality_gate_threshold"],
             "cross_validation": fit["cv"]})
     metrics = {
@@ -1867,7 +1898,7 @@ def supervised_experiment(rows: list[dict], scaled: list[dict],
                    "label ; vidéos potentiellement vues au train et au test ; scores ridge "
                    "non calibrés ; règles de qualité expérimentales ; labels dérivés."),
     }
-    if TARGET == "valence":
+    if BINARY:
         metrics["operating_point"] = {"rule": "HIGH si centile intra-sujet > 1 - p_train du pli",
                                       "p_train_by_fold": [f["p_train"] for f in folds]}
         metrics["per_subject"] = subjects
@@ -1876,6 +1907,132 @@ def supervised_experiment(rows: list[dict], scaled: list[dict],
     knowledge = {name: [fit["kb"][name] for fit, *_ in results] for name in ("raw", "stable")}
     knowledge["epistemic"] = [fit["epistemic"][0] for fit, *_ in results]
     return predictions, metrics, trace, knowledge
+
+
+# ---------------------------------------------------------------------------
+# Piste « structure logique » : reconstruire final_emotion_label à partir des
+# sources d'annotation par une théorie argumentative EXPERTE, zero-shot.
+# ---------------------------------------------------------------------------
+EMOTIONS = ("anger", "fear", "disgust", "sadness", "joy", "surprise", "excitement",
+            "relaxation", "guilt", "sensuality", "curiosity", "neutral")
+SOURCES = ("default_emotion_label", "expected_emotion_label", "self_reported_emotion_1",
+           "self_reported_emotion_2", "self_reported_emotion_3")
+
+
+# Rôle : perception valence-arousal du Dataset Paper (Supplementary) : une KDE
+# gaussienne 2D par émotion (facteur de bande 0,2), ajustée sur les essais où
+# l'émotion est l'auto-déclaration de rang 1 ; appartenance normalisée M_e,
+# émotion prédite (argmax) et plus petit ensemble cumulant >= 78 %. Ajustée
+# sur les participants d'entraînement du pli : le label final n'est pas lu.
+def kde_memberships(train: list[dict], test: list[dict]) -> list[tuple[str | None, set, list]]:
+    from scipy.stats import gaussian_kde
+
+    kdes = {}
+    for e in EMOTIONS:
+        pts = np.asarray([(r["v"], r["a"]) for r in train
+                          if r["s1"] == e and np.isfinite(r["v"]) and np.isfinite(r["a"])]).T
+        if pts.size and pts.shape[1] >= 5 and np.linalg.matrix_rank(np.cov(pts)) == 2:
+            kdes[e] = gaussian_kde(pts, bw_method=0.2)
+    pairs = sorted({(r["v"], r["a"]) for r in test if np.isfinite(r["v"]) and np.isfinite(r["a"])})
+    dens = (np.stack([kdes[e](np.asarray(pairs).T) if e in kdes else np.zeros(len(pairs))
+                      for e in EMOTIONS], axis=1) if pairs and kdes else np.zeros((0, 12)))
+    lookup = {}
+    for pair, d in zip(pairs, dens):
+        m = d / (d.sum() + 1e-12)
+        order = np.argsort(-m)
+        k = int(np.searchsorted(np.cumsum(m[order]), .78) + 1)
+        lookup[pair] = (EMOTIONS[order[0]] if d.sum() > 0 else None,
+                        {EMOTIONS[i] for i in order[:k]} if d.sum() > 0 else set(), m.tolist())
+    return [lookup.get((r["v"], r["a"]), (None, set(), [0.0] * 12)) for r in test]
+
+
+# Rôle : la procédure du Dataset Paper (Supplementary Fig. 3) écrite comme une
+# théorie NOESIS, SANS AUCUN entraînement sur le label final. Chaque source
+# applicable est un argument pour son émotion ; deux émotions différentes
+# s'attaquent ; l'ordre de la procédure devient des priorités (méta-attaques) :
+# accord KDE/attendu > auto-déclaration 1 > 2 > 3 (retenue si = KDE, dans
+# l'ensemble 78 % ou = attendu) > attendu s'il est dans l'ensemble 78 % >
+# défaut de la vidéo. Sans KDE valide, le repli n'est pas documenté : on prend
+# auto-déclaration 1 puis attendu (choix déclaré). Décision par point fixe.
+def expert_label_theory(row: dict, kde: tuple) -> dict:
+    pred, members, _ = kde
+    exp, s = row["expected"], [row["s1"], row["s2"], row["s3"]]
+    args = []
+    if pred is not None:
+        if exp and pred == exp:
+            args.append(("K_kde_agrees_expected", exp))
+        for k, sk in enumerate(s, 1):
+            if sk and (sk == pred or sk in members or sk == exp):
+                args.append((f"S{k}_self_report", sk))
+        if exp and exp in members:
+            args.append(("X_expected_in_kde_set", exp))
+    else:
+        args += [(n, x) for n, x in (("F_self_report_1", s[0]), ("F_expected", exp)) if x]
+    if row["default"]:
+        args.append(("D_video_default", row["default"]))
+    kb = {"rules": [{"id": a, "conclusion": lab, "conditions": [], "quality": {}} for a, lab in args],
+          "priorities": [{"id": f"P_{a}_OVER_{b}", "stronger": a, "weaker": b, "conditions": []}
+                         for i, (a, la) in enumerate(args) for b, lb in args[i + 1:] if la != lb]}
+    verdict = reason_with_rules(kb, {})
+    winner = next((t["rule_id"] for t in verdict["applicable_rules"] if t["state"] == "IN"), None)
+    return {"decision": verdict["decision"], "status": verdict["status"], "winning_source": winner}
+
+
+# Rôle : comparer, sur des participants jamais vus, la théorie experte
+# zero-shot à des modèles ENTRAÎNÉS sur les mêmes sources : ridge one-hot
+# (avec ou sans les scores KDE), règles NOESIS apprises (learn_rules +
+# stabilité inter-sujets), et chaque source prise seule. Plis par participant.
+def label_theory_experiment(label_path: Path) -> dict:
+    df = pd.read_csv(label_path, na_values=["TESTSUBJECT"], low_memory=False)
+    df = df[df["final_emotion_label"].notna()]
+    clean = lambda x: str(x).strip().lower() if pd.notna(x) and str(x).strip().lower() in EMOTIONS else None
+    rows = [{"participant": str(r["participant_id"]), "label": clean(r["final_emotion_label"]),
+             "default": clean(r["default_emotion_label"]), "expected": clean(r["expected_emotion_label"]),
+             "s1": clean(r["self_reported_emotion_1"]), "s2": clean(r["self_reported_emotion_2"]),
+             "s3": clean(r["self_reported_emotion_3"]),
+             "v": float(pd.to_numeric(r.get("rating_valence"), errors="coerce")),
+             "a": float(pd.to_numeric(r.get("rating_arousal"), errors="coerce"))}
+            for r in df.to_dict("records")]
+    rows = [r for r in rows if r["label"]]
+    onehot = [f"{k}={e}" for k in ("default", "expected", "s1", "s2", "s3") for e in EMOTIONS]
+    for r in rows:
+        r.update({f"{k}={e}": float(r[k] == e) for k in ("default", "expected", "s1", "s2", "s3")
+                  for e in EMOTIONS})
+        r.update(valence=r["v"], arousal=r["a"])
+    hits = {k: [] for k in ("expert_theory", "ridge_sources", "ridge_sources_kde", "learned_rules",
+                            "default_only", "expected_only", "self_report_1_else_default")}
+    winners, learned_cov = Counter(), []
+    for tr_i, te_i in participant_folds(rows, 4):
+        train, test = [rows[i] for i in tr_i], [rows[i] for i in te_i]
+        kde_tr, kde_te = kde_memberships(train, train), kde_memberships(train, test)
+        for r, (_, _, m) in zip(train, kde_tr):
+            r.update({f"kde_{e}": x for e, x in zip(EMOTIONS, m)})
+        for r, (_, _, m) in zip(test, kde_te):
+            r.update({f"kde_{e}": x for e, x in zip(EMOTIONS, m)})
+        y = [r["label"] for r in test]
+        expert = [expert_label_theory(r, k) for r, k in zip(test, kde_te)]
+        winners.update(e["winning_source"] for e in expert)
+        hits["expert_theory"] += [e["decision"] == t for e, t in zip(expert, y)]
+        for name, cols in (("ridge_sources", onehot + ["valence", "arousal"]),
+                           ("ridge_sources_kde", onehot + ["valence", "arousal"] + [f"kde_{e}" for e in EMOTIONS])):
+            scores, labels = ridge_scores(train, test, cols, 1.0)
+            hits[name] += [labels[i] == t for i, t in zip(np.argmax(scores, axis=1), y)]
+        kb = learn_rules(train, onehot, "label", [int(i) + 2 for i in tr_i],
+                         subjects=[r["participant"] for r in train])
+        ruled = [reason_with_rules(kb, r) for r in test]
+        learned_cov += [v["status"] == "SUPPORTED" for v in ruled]
+        hits["learned_rules"] += [v["decision"] == t for v, t in zip(ruled, y)]
+        hits["default_only"] += [r["default"] == t for r, t in zip(test, y)]
+        hits["expected_only"] += [r["expected"] == t for r, t in zip(test, y)]
+        hits["self_report_1_else_default"] += [(r["s1"] or r["default"]) == t for r, t in zip(test, y)]
+    result = {"rows": len(rows), "participants": len({r["participant"] for r in rows}),
+              "protocol": "4 plis par participant ; la théorie experte n'est entraînée sur rien "
+                          "(seule la KDE valence-arousal est estimée, sur les auto-déclarations)",
+              "accuracy": {k: round(float(np.mean(v)), 4) for k, v in hits.items()},
+              "learned_rules_coverage": round(float(np.mean(learned_cov)), 4),
+              "expert_winning_source": dict(winners.most_common())}
+    print("[THEORIE LABEL]", json.dumps(result["accuracy"], ensure_ascii=False))
+    return result
 
 
 # Rôle : point d'entrée demandé exactement par le template HABS.
@@ -1920,6 +2077,14 @@ def process(data_dir: Path, out_dir: Path) -> None:
                   "max_trials_per_recording": MAX_TRIALS,
                   "window_seconds": WINDOW_SECONDS},
               "source_code": "process.py only"}
+    # Théorie experte du label final (Dataset Paper) : tableau seul, sans BDF.
+    if label_path is not None and os.getenv("HABS_LABEL_THEORY", "1") == "1":
+        try:
+            report["label_theory"] = label_theory_experiment(label_path)
+            (out_dir / "label_theory.json").write_text(json.dumps(
+                report["label_theory"], ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            report["label_theory"] = {"status": "FAILED", "reason": str(exc)}
     # Le sample déclenche déjà le raisonneur, même sans classification d'émotions.
     trace = []
     for row in demo:
