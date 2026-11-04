@@ -188,13 +188,26 @@ BANDS = {
 REGIONS = ("frontal", "central", "posterior", "temporal")
 EEG_FEATURES = [f"eeg_{band}_{region}" for band in BANDS for region in REGIONS]
 EEG_FEATURES += [f"eeg_{band}_relative" for band in BANDS]
-EEG_FEATURES += ["eeg_alpha_asymmetry", "eeg_bad_channel_fraction",
-                 "eeg_flat_channel_fraction", "eeg_muscle_index"]
+EEG_FEATURES += ["eeg_alpha_asymmetry"]
+# Pipeline v2 : les caractéristiques de QUALITÉ décrivent la mesure (canaux
+# saturés > 350 µV, canaux plats, contamination EMG), pas l'activité cérébrale.
+# Séparation épistémique / pratique (cours de P. Moraitis) : elles ne servent
+# jamais de prédicteurs (ridge, règles) et ne sont jamais z-scorées (leurs
+# seuils sont physiques) ; elles sont lues brutes par la fiabilité des
+# capteurs, la porte qualité et l'apprentissage des arguments épistémiques.
+# Choix fait a priori ; HABS_QUALITY_AS_PREDICTORS=1 rétablit la v1.
+QUALITY_FEATURES = ["eeg_bad_channel_fraction", "eeg_flat_channel_fraction", "eeg_muscle_index"]
+QUALITY_AS_PREDICTORS = os.getenv("HABS_QUALITY_AS_PREDICTORS", "0") == "1"
+PIPELINE = "v1" if QUALITY_AS_PREDICTORS else "v2"
+if QUALITY_AS_PREDICTORS:
+    EEG_FEATURES += QUALITY_FEATURES
 PHYSIO_FEATURES = ["ecg_bpm", "ecg_rr_variability", "gsr_median_us",
                    "gsr_std_us", "gsr_slope_us_s", "resp_std", "resp_slow_power"]
-ALL_FEATURES = EEG_FEATURES + PHYSIO_FEATURES
-if RULE_EXCLUDE - set(ALL_FEATURES):        # une faute de frappe ne doit pas passer
-    raise ValueError(f"HABS_RULE_EXCLUDE inconnues : {sorted(RULE_EXCLUDE - set(ALL_FEATURES))}")
+ALL_FEATURES = EEG_FEATURES + PHYSIO_FEATURES          # prédicteurs (z-scorés par sujet)
+# Colonnes des tables écrites et des fenêtres artefact : prédicteurs + qualité.
+TABLE_FEATURES = list(dict.fromkeys(ALL_FEATURES + QUALITY_FEATURES))
+if RULE_EXCLUDE - set(TABLE_FEATURES):      # une faute de frappe ne doit pas passer
+    raise ValueError(f"HABS_RULE_EXCLUDE inconnues : {sorted(RULE_EXCLUDE - set(TABLE_FEATURES))}")
 RULE_FEATURES = [f for f in ALL_FEATURES if f not in RULE_EXCLUDE]
 # Experts par capteur (famille « multimodal ») et ablations leave-one-out.
 MODALITY_FEATURES = {"eeg": EEG_FEATURES,
@@ -323,7 +336,7 @@ def read_window(reader, layout: dict, start_s: float, seconds: float) -> dict:
 # puis on agrège par région et calcule les proportions d'énergie. On surveille
 # aussi amplitudes extrêmes, électrodes plates et un indice musculaire (EMG).
 def eeg_features(data: np.ndarray, names: list[str], fs: float) -> dict:
-    result = {k: float("nan") for k in EEG_FEATURES}
+    result = {k: float("nan") for k in EEG_FEATURES + QUALITY_FEATURES}
     if data.ndim != 2 or data.shape[0] < 4 or data.shape[1] < 2 * fs:
         raise ValueError("EEG trop court ou nombre de canaux insuffisant")
     finite = np.isfinite(data).all(axis=1)
@@ -1781,6 +1794,71 @@ def vote_knowledge(classes: list[str]) -> dict:
                       for m in MODALITY_FEATURES for c in classes], "priorities": []}
 
 
+MODALITY_OF = {f: m for m, fs in MODALITY_FEATURES.items() for f in fs}
+_ROUTE_CACHE: dict = {}
+
+
+# Rôle : décider QUELS capteurs croire pour un essai, par le point fixe NOESIS.
+# Méthode : un argument « use:S » par sous-ensemble non vide S de capteurs ;
+# deux sous-ensembles différents sont des choix incompatibles (attaque
+# mutuelle) ; use:S est SAPÉ (attaque épistémique à sens unique) si S contient
+# un capteur jugé non fiable ; si S ⊃ T, use:S a priorité sur use:T
+# (méta-attaque : à validité égale, plus d'information). Le point fixe
+# accepte exactement S = {capteurs fiables} (vérifié pour les 16
+# configurations par --self-test) ; aucun capteur fiable -> () = abstention.
+# Le verdict ne dépend que de la fiabilité : un calcul par configuration.
+def trusted_modalities(reliable: dict) -> tuple[str, ...]:
+    key = tuple(bool(reliable[m]) for m in MODALITY_FEATURES)
+    if key not in _ROUTE_CACHE:
+        mods = list(MODALITY_FEATURES)
+        subsets = [s for n in range(1, len(mods) + 1) for s in itertools.combinations(mods, n)]
+        name = lambda s: "use:" + "+".join(s)
+        kb = {"rules": [{"id": name(s), "conclusion": "+".join(s), "conditions": [], "quality": {}}
+                        for s in subsets],
+              "priorities": [{"id": f"P_{name(s)}_OVER_{name(t)}", "stronger": name(s),
+                              "weaker": name(t), "conditions": []}
+                             for s in subsets for t in subsets if set(t) < set(s)]}
+        sapped = {name(s) for s in subsets if not all(reliable[m] for m in s)}
+        verdict = reason_with_rules(kb, {}, sapped=sapped)
+        _ROUTE_CACHE[key] = (tuple(verdict["decision"].split("+"))
+                             if verdict["status"] == "SUPPORTED" else ())
+    return _ROUTE_CACHE[key]
+
+
+# Ridge restreint aux capteurs gardés : réutilise un modèle déjà ajusté
+# (multi, multi_minus_X, capteur seul) et son alpha validé ; sinon ajuste un
+# ridge sur ces seules colonnes avec l'alpha du multimodal.
+def ridge_on_modalities(train: list[dict], test: list[dict], kept: tuple, alphas: dict,
+                        fitted: dict | None = None) -> tuple[np.ndarray, list[str]]:
+    dropped = [m for m in MODALITY_FEATURES if m not in kept]
+    name = ("multi" if not dropped else f"multi_minus_{dropped[0]}" if len(dropped) == 1
+            else kept[0] if len(kept) == 1 else None)
+    if fitted is not None and name in fitted:
+        return fitted[name]
+    cols = [c for c in ALL_FEATURES if MODALITY_OF[c] in kept]
+    return ridge_arrays(feature_matrix(train, cols), [r["label"] for r in train],
+                        feature_matrix(test, cols), alphas.get(name, alphas["multi"]))
+
+
+# Rôle : ridge multimodal ROUTÉ (famille multimodal / temps réel) : chaque essai
+# est décidé par le ridge des seuls capteurs que NOESIS juge fiables pour lui.
+# Aucun capteur fiable : scores = fréquences du train (pas d'information).
+def routed_ridge(train: list[dict], test: list[dict], reliable: list[dict], alphas: dict,
+                 fitted: dict | None = None) -> tuple[np.ndarray, list[str]]:
+    labels = sorted(set(r["label"] for r in train))
+    prior = np.asarray([np.mean([r["label"] == c for r in train]) for c in labels])
+    scores = np.tile(prior, (len(test), 1))
+    groups = {}
+    for j, rel in enumerate(reliable):
+        groups.setdefault(trusted_modalities(rel), []).append(j)
+    for kept, idx in groups.items():
+        if kept:
+            s, lab = ridge_on_modalities(train, test, kept, alphas, fitted)
+            assert lab == labels, (lab, labels)
+            scores[idx] = s[idx]
+    return scores, labels
+
+
 # Rôle : entraîner TOUS les modèles sur le train puis décider chaque essai test.
 # Méthode : ridge EEG seul et multimodal (alpha par validation croisée),
 # règles + exceptions brutes (port fidèle du lab) et mêmes règles filtrées par
@@ -1826,6 +1904,8 @@ def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
         return out
     rel_test = [sensor_reliability(r, b) for r, b in zip(raw_test, beliefs)]
     test_votes = [votes_of(j) for j in range(len(test))]
+    # Ridge routé : capteurs choisis essai par essai par le point fixe NOESIS.
+    models["multi_routed"] = routed_ridge(train, test, rel_test, alpha, fitted=models)
     ruled["modal_quorum"] = [modal_quorum(v, rel) for v, rel in zip(test_votes, rel_test)]
     if EPISTEMIC:
         ruled["stable_epistemic"] = [reason_with_rules(kb["stable"], r, b)
@@ -1924,7 +2004,7 @@ def summarize(outs: list[dict]) -> tuple[dict, dict]:
         return [v for o in outs for v in o[key]]
     y = cat("y")
     headline = {"accuracy_majority": accuracy(cat("majority"), y)}
-    for name in MODEL_SETS:
+    for name in [n for n in (*MODEL_SETS, "multi_routed") if n in outs[0]]:
         headline[f"accuracy_{name}"] = accuracy(cat(name), y)
     variants = [k[len("status_"):] for k in outs[0] if k.startswith("status_")]
     for name in variants:
@@ -1970,7 +2050,7 @@ def learn_epistemic(artefacts: list[dict], train_people: set[str]) -> tuple[dict
     train = [artefacts[i] for i in idx]
     if len({a["label"] for a in train}) < 2:
         return None, {"status": "NO_ARTEFACT_TRAINING_DATA", "train_windows": len(train)}
-    kb = learn_rules(train, ALL_FEATURES, "label", [i + 2 for i in idx],
+    kb = learn_rules(train, TABLE_FEATURES, "label", [i + 2 for i in idx],
                      subjects=[a["participant"] for a in train])
     held = [a for a in artefacts if a["participant"] not in train_people]
     verdicts = [reason_with_rules(kb, a) for a in held]
@@ -2136,7 +2216,8 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict,
 # porte qualité NOESIS garde les valeurs brutes, car ses seuils sont absolus.
 # L'accuracy conditionnelle ne remplace JAMAIS l'accuracy totale.
 def supervised_experiment(rows: list[dict], scaled: list[dict],
-                          artefacts: list[dict] | None = None) -> tuple:
+                          artefacts: list[dict] | None = None,
+                          artefacts_raw: list[dict] | None = None) -> tuple:
     splits = participant_folds(rows) if FOLDS else [participant_split(rows)]
     cache = {}
     results = evaluate_splits(scaled, splits, rows, artefacts=artefacts, cache=cache)
@@ -2208,6 +2289,8 @@ def supervised_experiment(rows: list[dict], scaled: list[dict],
         "data_source": SOURCE,
         "feature_normalization": NORMALIZE,
         "rule_features_excluded": sorted(RULE_EXCLUDE),
+        "pipeline": {"version": PIPELINE, "quality_features_reserved_for_reliability":
+                     None if QUALITY_AS_PREDICTORS else QUALITY_FEATURES},
         "split": (f"participant {FOLDS}-fold (seed {SEED})" if FOLDS else
                   "fixed (HABS_TEST_PARTICIPANTS)" if TEST_PARTICIPANTS else f"random (seed {SEED})"),
         "test_participant_ids": sorted(set(p["participant"] for p in predictions)),
@@ -2226,7 +2309,9 @@ def supervised_experiment(rows: list[dict], scaled: list[dict],
         metrics["per_subject"] = subjects
     if TARGET == "arousal" and os.getenv("HABS_FAILURES", "1") == "1":
         # Critère principal de la famille « temps réel » (fixé le 2026-11-04).
-        metrics["sensor_failure"] = failure_experiment(rows, splits)
+        metrics["sensor_failure"] = failure_experiment(
+            rows, splits, artefacts_raw=artefacts_raw,
+            epistemic_kbs=[cache[k][0] for k in range(len(splits))] if EPISTEMIC else None)
     if PERMUTATIONS:
         metrics["permutation_test"] = permutation_test(scaled, splits, headline, rows, cache=cache)
     knowledge = {name: [fit["kb"][name] for fit, *_ in results] for name in ("raw", "stable")}
@@ -2246,12 +2331,26 @@ FAILURE_SEEDS = 5
 # soit 1,0 µS), exactement ce qu'enregistre le capteur de P026 : médiane 1,0,
 # écart-type 0, pente 0 -> simulation EXACTE (un signal constant donne ces
 # valeurs). ECG perdu = aucun battement détecté : caractéristiques absentes.
-def inject_failure(row: dict, kind: str) -> dict:
+# Pannes TROMPEUSES (exploratoire, spécifiées avant tout run le 2026-11-04) :
+# gsr_short = électrode en court-circuit / saturée : conductance hors de la
+# plage physique (150 µS > borne de plausibilité 100 µS), signal instable
+# (écart-type 5 µS) et pente forte de signe aléatoire (±1 µS/s), qui ferait
+# conclure à tort « hausse » ou « baisse » d'activation ; eeg_movement = l'EEG
+# de l'essai est remplacé par une VRAIE fenêtre de la tâche artefact (yeux,
+# tête, mâchoire) du même participant, caractéristiques de qualité comprises.
+def inject_failure(row: dict, kind: str, rng: np.random.Generator | None = None,
+                   artefact_pool: list[dict] | None = None) -> dict:
     out = dict(row)
     if kind == "gsr_disconnected":
         out.update(gsr_median_us=1.0, gsr_std_us=0.0, gsr_slope_us_s=0.0)
     elif kind == "ecg_lost":
         out.update(ecg_bpm=float("nan"), ecg_rr_variability=float("nan"))
+    elif kind == "gsr_short":
+        sign = 1.0 if rng is None or rng.random() < .5 else -1.0
+        out.update(gsr_median_us=150.0, gsr_std_us=5.0, gsr_slope_us_s=sign)
+    elif kind == "eeg_movement" and artefact_pool:
+        window = artefact_pool[int(rng.integers(len(artefact_pool))) if rng is not None else 0]
+        out.update({f: window.get(f, np.nan) for f in EEG_FEATURES + QUALITY_FEATURES})
     return out
 
 
@@ -2266,29 +2365,48 @@ def rules_on_unreliable(knowledge: dict, reliable: dict) -> set[str]:
 # Méthode : modèles appris sur des participants PROPRES ; pannes injectées sur
 # une fraction des essais de TEST de chaque participant (graines fixes), puis
 # normalisation par sujet recalculée (la panne contamine aussi les médianes,
-# comme en vrai). Systèmes : ridge multimodal aveugle ; ridge avec imputation
+# comme en vrai). Fiabilité de chaque capteur = plausibilité + croyance
+# épistémique apprise sur la tâche artefact des sujets d'ENTRAÎNEMENT du pli
+# (si disponible). Systèmes : ridge multimodal aveugle ; ridge avec imputation
 # (caractéristiques d'un capteur non fiable -> absentes -> médiane du train) ;
-# théorie experte NOESIS avec sape des règles du capteur non fiable ; même
-# théorie sans sape (ablation). Balanced accuracy et AUC moyennes par sujet ;
-# critère : dégradation 0 % -> 50 % de NOESIS <= 2 pts ET inférieure d'au
-# moins 3 pts à celle du ridge aveugle, IC 95 % par bootstrap sur les sujets.
+# ridge routé (capteurs choisis par NOESIS, trusted_modalities) ; théorie
+# experte NOESIS avec sape des règles du capteur non fiable ; même théorie
+# sans sape (ablation). Balanced accuracy et AUC moyennes par sujet ; critère
+# principal (gsr_disconnected) : dégradation 0 % -> 50 % de NOESIS <= 2 pts ET
+# inférieure d'au moins 3 pts à celle du ridge aveugle, IC 95 % par bootstrap
+# sur les sujets. Pannes trompeuses (gsr_short, eeg_movement) : exploratoires ;
+# bénéfice de la sape = perte sans sape - perte avec sape ; bénéfice du
+# routage = perte du ridge aveugle - perte du ridge routé.
 def failure_experiment(raw_rows: list[dict], splits: list,
-                       kinds: tuple = ("gsr_disconnected", "ecg_lost")) -> dict:
+                       kinds: tuple = ("gsr_disconnected", "ecg_lost", "gsr_short", "eeg_movement"),
+                       artefacts_raw: list[dict] | None = None,
+                       epistemic_kbs: list | None = None) -> dict:
     norm = normalize_by_participant if NORMALIZE == "participant" else (lambda r: [dict(x) for x in r])
     clean = norm(raw_rows)
-    systems = ("ridge_blind", "ridge_imputed", "noesis_sapping", "noesis_no_sapping")
+    systems = ("ridge_blind", "ridge_imputed", "ridge_routed", "noesis_sapping", "noesis_no_sapping")
+    sensor = {"gsr_disconnected": "gsr", "gsr_short": "gsr", "ecg_lost": "ecg", "eeg_movement": "eeg"}
+    pools = {}
+    for a in artefacts_raw or []:
+        if a.get("label") != "rest":
+            pools.setdefault(a["participant"], []).append(a)
     prepared = []
-    for ids_train, ids_test in splits:      # alpha et prior appris une fois, sur le train propre
+    for k, (ids_train, ids_test) in enumerate(splits):   # alpha et prior appris une fois, sur le train propre
         train = [clean[i] for i in ids_train]
         cv = cross_validate(train, verbose=False)
         people = sorted(set(r["participant"] for r in train))
         p_train = float(np.mean([np.mean([r["label"] == "high" for r in train if r["participant"] == p])
                                  for p in people]))
         prior = float(np.mean([r["label"] == "high" for r in train]))
-        prepared.append((train, ids_test, cv["selected_alpha"]["multi"], p_train, prior))
+        kb = epistemic_kbs[k] if epistemic_kbs else None
+        prepared.append((train, ids_test, cv["selected_alpha"], p_train, prior, kb))
     report = {"protocol": "train propre ; pannes sur les essais de test ; 5 graines ; "
-                          "normalisation par sujet recalculée après panne", "kinds": {}}
+                          "normalisation par sujet recalculée après panne ; fiabilité = "
+                          "plausibilité + croyance épistémique apprise (sujets d'entraînement)",
+              "pipeline": PIPELINE, "epistemic": bool(epistemic_kbs), "kinds": {}}
     for kind in kinds:
+        if kind == "eeg_movement" and not pools:
+            report["kinds"][kind] = {"status": "SKIPPED_NO_ARTEFACT_WINDOWS"}
+            continue
         per_level = {}
         for level in FAILURE_LEVELS:
             seeds = 1 if level in (0.0, 1.0) else FAILURE_SEEDS
@@ -2297,6 +2415,7 @@ def failure_experiment(raw_rows: list[dict], splits: list,
             detected = []
             for seed in range(seeds):
                 rng = np.random.default_rng(SEED + 1000 + seed)
+                inject_rng = np.random.default_rng(SEED + 2000 + seed)   # tirages propres à la panne
                 broken = [dict(r) for r in raw_rows]
                 hit = np.zeros(len(raw_rows), bool)
                 for person in sorted({r["participant"] for r in raw_rows}):
@@ -2304,25 +2423,27 @@ def failure_experiment(raw_rows: list[dict], splits: list,
                     chosen = rng.choice(idx, int(round(level * len(idx))), replace=False) if idx else []
                     hit[list(chosen)] = True
                 for i in np.flatnonzero(hit):
-                    broken[i] = inject_failure(raw_rows[i], kind)
-                for train, ids_test, alpha, p_train, prior in prepared:
+                    broken[i] = inject_failure(raw_rows[i], kind, inject_rng,
+                                               pools.get(raw_rows[i]["participant"]))
+                for train, ids_test, alphas, p_train, prior, kb in prepared:
                     test_raw = [broken[i] for i in ids_test]
                     test = norm(test_raw)
-                    reliable = [sensor_reliability(r, None) for r in test_raw]
-                    detected += [not rel["gsr" if kind.startswith("gsr") else "ecg"]
-                                 for rel, i in zip(reliable, ids_test) if hit[i]]
+                    reliable = [sensor_reliability(r, epistemic_belief(kb, z))
+                                for r, z in zip(test_raw, test)]
+                    detected += [not rel[sensor[kind]] for rel, i in zip(reliable, ids_test) if hit[i]]
                     xtr, ytr = feature_matrix(train, ALL_FEATURES), [r["label"] for r in train]
                     xte = feature_matrix(test, ALL_FEATURES)
-                    s, lab = ridge_arrays(xtr, ytr, xte, alpha)
+                    s, lab = ridge_arrays(xtr, ytr, xte, alphas["multi"])
                     scores = {"ridge_blind": s[:, lab.index("high")]}
                     masked = xte.copy()
                     for j, rel in enumerate(reliable):
                         for c, f in enumerate(ALL_FEATURES):
-                            m = next(k for k, fs in MODALITY_FEATURES.items() if f in fs)
-                            if not rel[m]:
+                            if not rel[MODALITY_OF[f]]:
                                 masked[j, c] = np.nan
-                    s, lab = ridge_arrays(xtr, ytr, masked, alpha)
+                    s, lab = ridge_arrays(xtr, ytr, masked, alphas["multi"])
                     scores["ridge_imputed"] = s[:, lab.index("high")]
+                    s, lab = routed_ridge(train, test, reliable, alphas)
+                    scores["ridge_routed"] = s[:, lab.index("high")]
                     scores["noesis_sapping"] = np.asarray([rule_score(reason_with_rules(
                         EXPERT_AROUSAL, r, sapped=rules_on_unreliable(EXPERT_AROUSAL, rel)), prior)
                         for r, rel in zip(test, reliable)])
@@ -2340,20 +2461,29 @@ def failure_experiment(raw_rows: list[dict], splits: list,
         drop = {s: np.asarray([per_level[0.0]["ba"][s][p] - per_level[.5]["ba"][s][p] for p in people])
                 for s in systems}
         gap = drop["ridge_blind"] - drop["noesis_sapping"]
+        sapping = drop["noesis_no_sapping"] - drop["noesis_sapping"]
+        routing = drop["ridge_blind"] - drop["ridge_routed"]
         boot = np.random.default_rng(SEED + 7).integers(0, len(people), (2000, len(people)))
         ci = lambda x: [round(float(q), 4) for q in np.quantile(x[boot].mean(axis=1), [.025, .975])]
         report["kinds"][kind] = {
+            "role": "critère principal" if kind == "gsr_disconnected" else
+                    "exploratoire (panne trompeuse)" if kind in ("gsr_short", "eeg_movement") else "secondaire",
             "mean_subject_ba": {s: {str(lv): mean(lv, "ba", s) for lv in FAILURE_LEVELS} for s in systems},
             "mean_subject_auc": {s: {str(lv): mean(lv, "auc", s) for lv in FAILURE_LEVELS} for s in systems},
             "failure_detected_fraction": {str(lv): per_level[lv]["failure_detected"] for lv in FAILURE_LEVELS},
             "ba_drop_0_to_50": {s: round(float(drop[s].mean()), 4) for s in systems},
             "noesis_drop_ci95": ci(drop["noesis_sapping"]),
             "ridge_minus_noesis_drop": round(float(gap.mean()), 4), "ridge_minus_noesis_drop_ci95": ci(gap),
+            "sapping_benefit": round(float(sapping.mean()), 4), "sapping_benefit_ci95": ci(sapping),
+            "routing_benefit": round(float(routing.mean()), 4), "routing_benefit_ci95": ci(routing),
             "criterion_point": bool(drop["noesis_sapping"].mean() <= .02 and gap.mean() >= .03),
             "criterion_ci": bool(ci(drop["noesis_sapping"])[1] <= .02 and ci(gap)[0] >= .03)}
+        r = report["kinds"][kind]
         print(f"[PANNES {kind}] BA 0→50 % : " + ", ".join(
-            f"{s} {report['kinds'][kind]['ba_drop_0_to_50'][s]:+.4f}" for s in systems)
-            + f" | critère (point) {report['kinds'][kind]['criterion_point']}", flush=True)
+            f"{s} {r['ba_drop_0_to_50'][s]:+.4f}" for s in systems)
+            + f" | sape {r['sapping_benefit']:+.4f} {r['sapping_benefit_ci95']}"
+            + f" | routage {r['routing_benefit']:+.4f} {r['routing_benefit_ci95']}"
+            + f" | détectée à 50 % {r['failure_detected_fraction']['0.5']}", flush=True)
     return report
 
 
@@ -2510,13 +2640,13 @@ def process(data_dir: Path, out_dir: Path) -> None:
     labels = index_labels(label_path) if label_path else {}
     labeled = collect_labeled(data_dir, labels)
     pd.DataFrame(labeled, columns=["participant", "recording", "marker", "video",
-                                        "label", *ALL_FEATURES]).to_csv(
+                                        "label", *TABLE_FEATURES]).to_csv(
         out_dir / "labeled_features.tsv", sep="\t", index=False)
     # Mêmes lignes, même ordre : les seuils des règles apprises s'y lisent.
     scaled = normalize_by_participant(labeled) if NORMALIZE == "participant" else labeled
     if NORMALIZE == "participant":
         pd.DataFrame(scaled, columns=["participant", "recording", "marker", "video",
-                                      "label", *ALL_FEATURES]).to_csv(
+                                      "label", *TABLE_FEATURES]).to_csv(
             out_dir / "labeled_features_zscore.tsv", sep="\t", index=False)
     report = {"mode": "LOCAL_SAMPLE_OR_SUPERVISED", "demo_windows": len(demo),
               "labels_file": label_path.name if label_path else None,
@@ -2544,15 +2674,16 @@ def process(data_dir: Path, out_dir: Path) -> None:
     report["sample_quality"] = dict(Counter(r["quality_assessment"] for r in demo))
     # On écrit aussi le verdict logique directement dans le TSV du sample.
     pd.DataFrame(demo, columns=["participant", "recording", "task", "instruction",
-                                     "onset_s", "quality_assessment", *ALL_FEATURES]).to_csv(
+                                     "onset_s", "quality_assessment", *TABLE_FEATURES]).to_csv(
         out_dir / "demo_features.tsv", sep="\t", index=False)
     if len(set(r["participant"] for r in labeled)) >= 3 and len(set(
             r["label"] for r in labeled)) >= 2:
         # Tâche artefact des mêmes participants : base des arguments épistémiques.
         artefacts = collect_artefacts(data_dir, {r["participant"] for r in labeled}) if EPISTEMIC else []
-        columns = ["participant", "recording", "instruction", "label", "onset_s", *ALL_FEATURES]
+        columns = ["participant", "recording", "instruction", "label", "onset_s", *TABLE_FEATURES]
         pd.DataFrame(artefacts, columns=columns).to_csv(
             out_dir / "artefact_features.tsv", sep="\t", index=False)
+        artefacts_raw = artefacts        # valeurs brutes : pannes « eeg_movement »
         if NORMALIZE == "participant" and artefacts:
             artefacts = normalize_by_participant(artefacts, reference=labeled)
             pd.DataFrame(artefacts, columns=columns).to_csv(
@@ -2560,7 +2691,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
         report["artefact_windows"] = len(artefacts)
         try:
             predictions, result, prediction_trace, knowledge = supervised_experiment(
-                labeled, scaled, artefacts)
+                labeled, scaled, artefacts, artefacts_raw)
             trace.extend(prediction_trace)
             report["evaluation"] = result
             pd.DataFrame(predictions).to_csv(out_dir / "predictions.tsv",
@@ -2768,6 +2899,25 @@ def self_test() -> None:
     assert not rel["gsr"] and rel["ecg"] and rel["eeg"], rel
     assert rules_on_unreliable(EXPERT_AROUSAL, rel) == {"E_gsr_rise", "E_gsr_fall"}
     assert not sensor_reliability(inject_failure(good, "ecg_lost"), None)["ecg"]
+    # Pannes trompeuses : court-circuit GSR détecté (hors plage), EEG remplacé
+    # par une vraie fenêtre artefact (qualité comprise).
+    short = inject_failure(good, "gsr_short", np.random.default_rng(0))
+    assert not sensor_reliability(short, None)["gsr"] and abs(short["gsr_slope_us_s"]) == 1.0
+    moved = inject_failure(good, "eeg_movement", np.random.default_rng(0),
+                           [{"eeg_bad_channel_fraction": .5, "eeg_alpha_posterior": 9.0}])
+    assert moved["eeg_alpha_posterior"] == 9.0 and not sensor_reliability(moved, None)["eeg"]
+    # Routage NOESIS : pour les 16 configurations, le point fixe accepte
+    # exactement l'ensemble des capteurs fiables (aucun -> abstention).
+    for flags in itertools.product((True, False), repeat=len(MODALITY_FEATURES)):
+        rel = dict(zip(MODALITY_FEATURES, flags))
+        assert trusted_modalities(rel) == tuple(m for m in MODALITY_FEATURES if rel[m]), rel
+    # v2 : la qualité n'est jamais un prédicteur ni z-scorée (seuils physiques).
+    if not QUALITY_AS_PREDICTORS:
+        assert not set(QUALITY_FEATURES) & set(ALL_FEATURES + RULE_FEATURES)
+        assert not any(set(QUALITY_FEATURES) & set(c) for c in MODEL_SETS.values())
+        z = normalize_by_participant([dict(good, participant="Q", eeg_bad_channel_fraction=v)
+                                      for v in (.1, .2, .4)])
+        assert [r["eeg_bad_channel_fraction"] for r in z] == [.1, .2, .4]
     # Accélérations : énumération vectorisée des conjonctions = boucle d'origine
     # (mêmes conjonctions, même ordre) ; ridge en deux temps = ridge direct.
     g = np.random.default_rng(3)
@@ -2797,7 +2947,7 @@ def self_test() -> None:
           "hold-out participant, refus qualité, unité GSR, règles + exceptions, "
           "normalisation robuste, stabilité inter-sujets, AUC et lecture v27, plis, "
           "gradient U2 = différences finies, priorités composées, sape épistémique, "
-          "quorum de capteurs, pannes de capteurs, accélérations exactes (conjonctions, ridge en deux temps).")
+          "quorum de capteurs, pannes de capteurs, accélérations exactes (conjonctions, ridge en deux temps), pannes trompeuses, routage NOESIS des capteurs, qualité hors prédicteurs (v2).")
 
 
 # Rôle : autoriser le test Python direct sans contourner l'interface HABS.
