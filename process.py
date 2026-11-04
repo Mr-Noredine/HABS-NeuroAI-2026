@@ -1,99 +1,1633 @@
-"""The only file you need to change.
+"""HABS Neuro-AI — un seul fichier à remplacer dans le template officiel.
 
-This one is the notebook's example feature, run over many recordings instead
-of one: load a resting-state recording with the dataset's own loader, take the
-Welch power spectrum of every electrode, and integrate 8-12 Hz to get absolute
-alpha power in uV^2. Explore in starting_notebooks/bdf_exploration.ipynb, then
-change this file -- it is the same computation, so the numbers agree.
+Objectif
+--------
+1. Démontrer dès maintenant une analyse EEG + physiologie et un raisonnement
+   symbolique traçable sur les tâches resting-state / artefact du dossier sample/.
+2. Si labels_train.csv (ou labels.csv) et les BDF emotion-video sont là, apprendre un
+   classifieur simple, puis comparer EEG seul et EEG + ECG/GSR/respiration sur
+   des participants jamais vus à l'entraînement.
+3. Ajouter une couche inspirée du noyau logique NOESIS : preuves à deux canaux,
+   attaques réifiées, exceptions et calcul d'un plus petit point fixe. Cette
+   couche sert à CONTRÔLER / EXPLIQUER / REFUSER une prédiction; elle ne crée
+   pas une preuve que l'émotion réelle du sujet est connue.
+4. Apprendre des règles ET des exceptions depuis la table des essais du train
+   (port de hackathon_agent_lab/noesis_policy_agent/rule_learning.py), puis
+   décider chaque essai test par le point fixe NOESIS : out/learned_rules.json.
 
-It is a starting point, not a suggestion about what to study.
+Compatibilité
+-------------
+- Contrat officiel : process(data_dir: Path, out_dir: Path) -> None.
+- Aucune modification de requirements.txt : numpy, pandas, scipy, pyedflib
+  sont déjà déclarés par le template HABS.
+- Lecture partielle des BDF par fenêtres pour limiter la RAM.
+- Seul fichier source à copier dans le dépôt : process.py.
+
+Commande locale : habs run --data ./sample --out ./out
+Auto-tests sans données BDF : python process.py --self-test
+
+Pour un jeu de données complet, les plafonds sont configurables sans éditer le
+code : HABS_MAX_PARTICIPANTS=20 HABS_MAX_TRIALS=18 habs run --data ./data --out ./out
+
+Test sur un participant fixé, validation croisée sur les autres :
+HABS_TEST_PARTICIPANTS=P004 HABS_MAX_TRIALS=100 python process.py --data data --out out
+Même protocole sur la valence haute (> 5) / basse (< 5) : ajouter HABS_TARGET=valence
+
+Évaluation complète (découpage aléatoire de 25 % des participants, graine fixe,
+normalisation robuste par sujet, règles brutes vs stables inter-sujets, AUC et
+balanced accuracy moyennes par sujet, test par permutation) :
+HABS_TARGET=valence HABS_MAX_PARTICIPANTS=30 HABS_MAX_TRIALS=100 \
+    HABS_PERMUTATIONS=200 python process.py --data data --out out/valence_cohort1
+
+Techniques reprises des notebooks HABS (~/HABS/notebooks_exp) : calibration
+sujet médiane/MAD et filtre de stabilité inter-sujets des règles (v27.1),
+lecture empirique logit des règles NOESIS (v27), AUC/BA par sujet au point de
+fonctionnement « prévalence du train » (v24.3), test nul de la chaîne (v15).
 """
 
-import sys
+from __future__ import annotations
+
+import argparse
+import hashlib
+import itertools
+import json
+import os
+import re
+import warnings
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-
-#: The loader that comes with the notebook travels with your job, because
-#: `habs submit` uploads this repository. It reads the .record_map beside a
-#: recording, so it knows which of the 84 channels are electrodes and which
-#: are ECG, respiration, skin conductance or gaze -- and it puts the 166 Hz
-#: gaze samples on the same timeline as the 1 kHz signals.
-sys.path.insert(0, str(Path(__file__).resolve().parent / "starting_notebooks"))
-from bdf_loader import load_bdf  # noqa: E402
-
-#: BDF headers do not agree on a unit. MNE wants volts.
-TO_VOLTS = {"V": 1.0, "mV": 1e-3, "uV": 1e-6, "µV": 1e-6, "μV": 1e-6, "nV": 1e-9}
-
-BAND = (8.0, 12.0)          # alpha
-RECORDINGS = 3              # raise it once you know how long yours take
+from scipy.signal import butter, find_peaks, sosfiltfilt, welch
+from scipy.stats import rankdata
 
 
-def alpha_power(bdf: Path) -> pd.DataFrame:
-    """Absolute alpha power per electrode, in uV^2. Notebook section 6."""
-    import mne
-    from scipy.integrate import trapezoid
+# Valeurs par défaut = l'expérience lancée sur le GPU, car `habs submit` ne
+# transmet aucune variable d'environnement : valence, données PREPROCESSED
+# (ICA, 0,5-48 Hz, référence moyenne), 23 premiers participants de la
+# cohorte 1, 4 plis par participant, 200 permutations. Chaque essai prélève
+# une fenêtre de 6 s, pas un BDF entier. Toute variable HABS_* les remplace
+# en local, ex. HABS_SOURCE=CURATED pour les données non nettoyées.
+SEED = 2026
+WINDOW_SECONDS = 6.0
+MAX_PARTICIPANTS = max(1, int(os.getenv("HABS_MAX_PARTICIPANTS", "23")))
+MAX_TRIALS = max(1, int(os.getenv("HABS_MAX_TRIALS", "100")))
+# Dossier lu sous data_dir : CURATED (brut) ou PREPROCESSED (nettoyé).
+SOURCE = os.getenv("HABS_SOURCE", "PREPROCESSED").strip().upper()
+if SOURCE not in ("CURATED", "PREPROCESSED"):
+    raise ValueError(f"HABS_SOURCE inconnu : {SOURCE!r} (CURATED ou PREPROCESSED)")
+# Cible apprise : "emotion" (12 classes, final_emotion_label) ou "valence"
+# (haute / basse d'après rating_valence, note 5 exclue).
+TARGET = os.getenv("HABS_TARGET", "valence").strip().lower()
+if TARGET not in ("emotion", "valence"):
+    raise ValueError(f"HABS_TARGET inconnu : {TARGET!r} (emotion ou valence)")
+VALENCE_MIDPOINT = 5.0
+# Normalisation des caractéristiques avant modèles et règles : "participant"
+# (z-score intra-participant) ou "none" (valeurs brutes, résultats d'origine).
+NORMALIZE = os.getenv("HABS_NORMALIZE", "participant").strip().lower()
+if NORMALIZE not in ("participant", "none"):
+    raise ValueError(f"HABS_NORMALIZE inconnu : {NORMALIZE!r} (participant ou none)")
+# Participants réservés au test final (ex. "P004" ou "P004,P005"). Vide :
+# tirage aléatoire de 25 % des participants avec la graine SEED.
+TEST_PARTICIPANTS = [p.strip() for p in
+                     os.getenv("HABS_TEST_PARTICIPANTS", "").split(",") if p.strip()]
+# Grille de régularisation ridge choisie par validation croisée sur le train.
+RIDGE_ALPHAS = (1.0, 8.0, 64.0, 512.0)
+# Apprentissage de règles NOESIS : mêmes valeurs par défaut que
+# learn_rules_from_csv du hackathon_agent_lab.
+RULE_MIN_SUPPORT = int(os.getenv("HABS_RULE_MIN_SUPPORT", "3"))
+RULE_MIN_PRECISION = float(os.getenv("HABS_RULE_MIN_PRECISION", "0.85"))
+RULE_MAX_CONDITIONS = min(3, max(1, int(os.getenv("HABS_RULE_MAX_CONDITIONS", "2"))))
+RULE_MAX_PER_CLASS = int(os.getenv("HABS_RULE_MAX_PER_CLASS", "8"))
+# Filtre de stabilité inter-sujets des règles, seuils repris de HABS v27.1 :
+# une règle doit toucher max(5, 25 %) des sujets du train, améliorer la
+# précision de sa classe chez >= 3 sujets et >= 60 % des sujets touchés, et
+# rester valide quand on retire un sujet du train dans >= 70 % des cas.
+STABILITY = {"min_subject_fraction": .25, "min_subject_floor": 5,
+             "min_improving_subjects": 3, "min_improving_fraction": .60,
+             "min_jackknife_fraction": .70}
+# Test par permutation (labels mélangés dans chaque participant) ; 0 = off.
+PERMUTATIONS = max(0, int(os.getenv("HABS_PERMUTATIONS", "200")))
+# Validation croisée par participant en K plis (chaque sujet testé une fois) ;
+# 0 ou 1 = un seul découpage (HABS_TEST_PARTICIPANTS ou 25 % aléatoires).
+FOLDS = int(os.getenv("HABS_FOLDS", "4"))
+FOLDS = FOLDS if FOLDS >= 2 else 0
+# Caractéristiques retirées du SEUL apprentissage des règles (ablation), ex.
+# HABS_RULE_EXCLUDE=eeg_bad_channel_fraction,eeg_flat_channel_fraction
+RULE_EXCLUDE = {f.strip() for f in os.getenv("HABS_RULE_EXCLUDE", "").split(",") if f.strip()}
+MAX_DEMO_FILES = 2
+MAX_DEMO_EVENTS = 8
+# Seuil de l'indice EMG (eeg_muscle_index). Sur P001 du sample, « serrer la
+# mâchoire » donne 0,30 et les autres fenêtres 0,06-0,23 : seuil provisoire,
+# calibré sur UN seul participant, à revalider sur davantage de sujets.
+MUSCLE_THRESHOLD = .25
 
-    raw, signals, channels = load_bdf(bdf)
-    electrodes = channels.loc[channels.mne_type == "eeg", "bdf_label"].tolist()
-    units = channels.set_index("bdf_label")["header_unit"].to_dict()
-    rate = float(raw.info["sfreq"])
+# Les bandes sont des DESCRIPTEURS du signal, pas des marqueurs exclusifs
+# d'une émotion. Les densités spectrales sont intégrées en microvolts².
+BANDS = {
+    "delta": (1.0, 4.0),
+    "theta": (4.0, 8.0),
+    "alpha": (8.0, 12.0),
+    "beta": (13.0, 30.0),
+    "gamma": (30.0, 42.0),
+}
+REGIONS = ("frontal", "central", "posterior", "temporal")
+EEG_FEATURES = [f"eeg_{band}_{region}" for band in BANDS for region in REGIONS]
+EEG_FEATURES += [f"eeg_{band}_relative" for band in BANDS]
+EEG_FEATURES += ["eeg_alpha_asymmetry", "eeg_bad_channel_fraction",
+                 "eeg_flat_channel_fraction", "eeg_muscle_index"]
+PHYSIO_FEATURES = ["ecg_bpm", "ecg_rr_variability", "gsr_median_us",
+                   "gsr_std_us", "gsr_slope_us_s", "resp_std", "resp_slow_power"]
+ALL_FEATURES = EEG_FEATURES + PHYSIO_FEATURES
+if RULE_EXCLUDE - set(ALL_FEATURES):        # une faute de frappe ne doit pas passer
+    raise ValueError(f"HABS_RULE_EXCLUDE inconnues : {sorted(RULE_EXCLUDE - set(ALL_FEATURES))}")
+RULE_FEATURES = [f for f in ALL_FEATURES if f not in RULE_EXCLUDE]
 
-    volts = np.vstack([signals[ch].to_numpy() * TO_VOLTS[units[ch]] for ch in electrodes])
-    eeg = mne.io.RawArray(volts, mne.create_info(electrodes, rate, "eeg"), verbose="ERROR")
-
-    # A two-second window: long enough to resolve the alpha peak, short enough
-    # that Welch averages over many of them.
-    window = min(round(2 * rate), eeg.n_times)
-    spectrum = eeg.compute_psd(method="welch", fmin=0.5, fmax=min(48.0, rate / 2),
-                               n_fft=window, n_per_seg=window, n_overlap=window // 2,
-                               verbose=False)
-    psd, freqs = spectrum.get_data(return_freqs=True)
-    psd = psd * 1e12                                   # V^2/Hz -> uV^2/Hz
-    band = (freqs >= BAND[0]) & (freqs <= BAND[1])
-
-    return pd.DataFrame({
-        "channel": electrodes,
-        "alpha_uV2": trapezoid(psd[:, band], x=freqs[band], axis=1),
-        "seconds": eeg.n_times / rate,
-    })
+# Facteurs de conversion : le spectre EEG est calculé en µV²/Hz.
+TO_UV = {"v": 1e6, "mv": 1e3, "uv": 1.0, "µv": 1.0,
+         "μv": 1.0, "nv": 1e-3}
 
 
+# Rôle : associer un nom d'électrode à une région anatomique APPROXIMATIVE.
+# Méthode : on applique les préfixes conventionnels 10-20 du jeu HABS. Cela
+# permet d'agréger 64 canaux en groupes stables sans supposer qu'une région
+# particulière représente à elle seule une émotion.
+def electrode_region(name: str) -> str:
+    n = name.strip().upper()
+    if n.startswith(("FT", "TP", "T9", "T7", "T8", "T10")):
+        return "temporal"
+    if n.startswith(("PO", "P", "O")):
+        return "posterior"
+    if n.startswith(("FC", "CP", "C")):
+        return "central"
+    return "frontal"
+
+
+# Rôle : analyser le fichier .record_map sans charger un BDF entier.
+# Méthode : les groupes de canaux du sidecar indiquent leur modalité, leurs
+# indices et leur vrai nom. On conserve uniquement les canaux EEG, ECG, GSR et
+# respiration. Les canaux oculométriques sont volontairement exclus : leurs
+# échantillons empaquetés à fréquence différente doivent être réalignés avec
+# leur origine temporelle, et les lire comme du 1 kHz serait incorrect.
+def sensor_layout(bdf: Path, reader) -> dict:
+    sidecar = bdf.with_suffix(".record_map")
+    if not sidecar.is_file():
+        raise FileNotFoundError(f"Sidecar indispensable manquant : {sidecar}")
+    info = json.loads(sidecar.read_text(encoding="utf-8"))
+    labels = reader.getSignalLabels()
+    rates = reader.getSampleFrequencies()
+    units = reader.getPhysicalDimension
+    result = {"eeg": [], "ecg": [], "gsr": [], "resp": []}
+    for stream in info.get("stream_map", {}).values():
+        for name, spec in stream.items():
+            if name.lower() in ("bdf annotations", "edf annotations"):
+                continue
+            if "channel_ranges" in spec:
+                first, last = spec["channel_ranges"]
+                indices = list(range(int(first), int(last) + 1))
+            else:
+                indices = [int(i) for i in spec.get("channel_indices", [])]
+            corr = spec.get("correction", {})
+            kind = str(corr.get("RecordType", name)).lower()
+            if kind == "eeg":
+                target = "eeg"
+            elif kind == "ecg":
+                target = "ecg"
+            elif kind in ("gsr", "eda"):
+                target = "gsr"
+            elif kind in ("resp", "respiration"):
+                target = "resp"
+            else:
+                continue
+            details = corr.get("Channels", [])
+            if len(details) != len(indices):
+                raise ValueError(f"Record map incohérente : {kind}")
+            for idx, detail in zip(indices, details):
+                if not 0 <= idx < len(labels):
+                    raise ValueError(f"Indice de canal hors limites : {idx}")
+                name_full = str(detail.get("name", ""))
+                if not (name_full == labels[idx] or
+                        (len(labels[idx]) == 16 and name_full.startswith(labels[idx]))):
+                    raise ValueError(f"Canal {idx} : désaccord BDF / record_map")
+                result[target].append((idx, name_full, float(rates[idx]),
+                                       str(units(idx)).strip()))
+    if not result["eeg"]:
+        raise ValueError(f"Aucune électrode EEG répertoriée dans {sidecar}")
+    rates_eeg = [x[2] for x in result["eeg"]]
+    if not np.allclose(rates_eeg, rates_eeg[0], rtol=1e-4):
+        raise ValueError("Les canaux EEG n'ont pas une fréquence commune")
+    return result
+
+
+# Rôle : ne lire que la portion utile d'un BDF multimodal.
+# Méthode : pyedflib décode chaque canal directement à son propre taux
+# d'échantillonnage; la fenêtre est spécifiée en SECONDES relatives au segment.
+# Les EEG sont convertis en µV. ECG, GSR et respiration conservent leur unité
+# BDF pour être traités séparément avec leur fréquence propre.
+def read_window(reader, layout: dict, start_s: float, seconds: float) -> dict:
+    sample_counts = reader.getNSamples()
+    result = {"eeg_names": [], "eeg": None, "eeg_fs": 0.0}
+    eeg_samples = []
+    for idx, name, fs, unit in layout["eeg"]:
+        factor = TO_UV.get(unit.lower())
+        if factor is None:
+            raise ValueError(f"Unité EEG inconnue : {name}={unit!r}")
+        a, n = max(0, round(start_s * fs)), round(seconds * fs)
+        if n < round(fs * 2) or a + n > sample_counts[idx]:
+            raise ValueError(f"Fenêtre hors bornes pour EEG {name}")
+        values = np.asarray(reader.readSignal(idx, a, n), dtype=float) * factor
+        eeg_samples.append(values)
+        result["eeg_names"].append(name)
+        result["eeg_fs"] = fs
+    result["eeg"] = np.vstack(eeg_samples)
+    for sensor in ("ecg", "gsr", "resp"):
+        result[sensor] = None
+        if not layout[sensor]:
+            continue
+        idx, name, fs, unit = layout[sensor][0]
+        a, n = max(0, round(start_s * fs)), round(seconds * fs)
+        if n < 8 or a + n > sample_counts[idx]:
+            continue
+        result[sensor] = (np.asarray(reader.readSignal(idx, a, n), dtype=float),
+                          fs, unit)
+    return result
+
+
+# Rôle : extraire des caractéristiques EEG informatives et un indicateur de
+# qualité, sans avoir accès à la véritable étiquette de l'essai.
+# Méthode : après suppression de la moyenne temporelle et référence commune
+# médiane, Welch estime la densité spectrale par canal. On intègre les bandes,
+# puis on agrège par région et calcule les proportions d'énergie. On surveille
+# aussi amplitudes extrêmes, électrodes plates et un indice musculaire (EMG).
+def eeg_features(data: np.ndarray, names: list[str], fs: float) -> dict:
+    result = {k: float("nan") for k in EEG_FEATURES}
+    if data.ndim != 2 or data.shape[0] < 4 or data.shape[1] < 2 * fs:
+        raise ValueError("EEG trop court ou nombre de canaux insuffisant")
+    finite = np.isfinite(data).all(axis=1)
+    clean = data[finite]
+    names = [n for n, ok in zip(names, finite) if ok]
+    if clean.shape[0] < 4:
+        raise ValueError("EEG non fini sur trop de canaux")
+    p2p = np.ptp(clean, axis=1)
+    result["eeg_bad_channel_fraction"] = float(np.mean(p2p > 350.0))
+    result["eeg_flat_channel_fraction"] = float(np.mean(p2p < 0.5))
+    reref = clean - np.median(clean, axis=0, keepdims=True)
+    reref -= reref.mean(axis=1, keepdims=True)
+    nperseg = min(reref.shape[1], max(256, round(2 * fs)))
+    f, psd = welch(reref, fs=fs, nperseg=nperseg,
+                   noverlap=nperseg // 2, axis=1)
+    total_mask = (f >= 1) & (f <= 42)
+    total_power = np.trapezoid(psd[:, total_mask], x=f[total_mask], axis=1)
+    # Indice EMG : 30-42 Hz rapporté à 4-42 Hz, SANS le delta (la dérive des
+    # données CURATED non filtrées écrasait le ratio 30-42 / 1-42, qui valait
+    # alors exactement eeg_gamma_relative). L'EMG est localisé (temporaux,
+    # mâchoire) : on prend le 90e percentile des canaux, pas la médiane.
+    emg_mask = (f >= 30) & (f <= 42)
+    ref_mask = (f >= 4) & (f <= 42)
+    emg_power = np.trapezoid(psd[:, emg_mask], x=f[emg_mask], axis=1)
+    ref_power = np.trapezoid(psd[:, ref_mask], x=f[ref_mask], axis=1)
+    result["eeg_muscle_index"] = float(
+        np.quantile(emg_power / np.maximum(ref_power, 1e-12), .9))
+    regions = np.asarray([electrode_region(n) for n in names])
+    band_power = {}
+    for band, (lo, hi) in BANDS.items():
+        mask = (f >= lo) & (f <= hi)
+        power = np.trapezoid(psd[:, mask], x=f[mask], axis=1)
+        band_power[band] = power
+        for region in REGIONS:
+            values = power[regions == region]
+            result[f"eeg_{band}_{region}"] = (
+                float(np.log1p(np.median(values))) if len(values)
+                else float("nan"))
+        result[f"eeg_{band}_relative"] = float(np.median(
+            power / np.maximum(total_power, 1e-12)))
+    # Ce contraste frontal gauche/droite est descriptif, non un diagnostic.
+    try:
+        p = dict(zip(names, band_power["alpha"]))
+        result["eeg_alpha_asymmetry"] = float(
+            np.log1p(p["F4"]) - np.log1p(p["F3"]))
+    except KeyError:
+        pass
+    return result
+
+
+# Rôle : calculer quelques caractéristiques physiologiques tout en respectant
+# les unités propres à l'ECG, la conductance cutanée et la respiration.
+# Méthode : ECG filtré puis recherche de pics R approximatifs, GSR converti
+# selon la table de calibration HABS (µV -> µS), respiration résumée par sa
+# dispersion et son énergie lente. Un capteur absent reste NaN : jamais zéro.
+def physiological_features(raw: dict) -> dict:
+    output = {k: float("nan") for k in PHYSIO_FEATURES}
+    ecg = raw.get("ecg")
+    if ecg is not None:
+        values, fs, _ = ecg
+        if len(values) >= 3 * fs and np.isfinite(values).all():
+            try:
+                sos = butter(3, [5.0, min(20.0, fs * .4)],
+                             fs=fs, btype="bandpass", output="sos")
+                sig = sosfiltfilt(sos, values)
+                # On évalue les deux polarités, car les dérivations ECG varient.
+                peaks_a, _ = find_peaks(sig, distance=int(.32 * fs),
+                                        prominence=max(float(np.std(sig)), 1e-12))
+                peaks_b, _ = find_peaks(-sig, distance=int(.32 * fs),
+                                        prominence=max(float(np.std(sig)), 1e-12))
+                peaks = peaks_a if len(peaks_a) >= len(peaks_b) else peaks_b
+                rr = np.diff(peaks) / fs
+                rr = rr[(rr >= .35) & (rr <= 1.5)]
+                if len(rr) >= 2:
+                    output["ecg_bpm"] = float(60 / np.median(rr))
+                    output["ecg_rr_variability"] = float(np.std(rr))
+            except (ValueError, FloatingPointError):
+                pass
+    gsr = raw.get("gsr")
+    if gsr is not None:
+        values, fs, unit = gsr
+        if np.isfinite(values).all() and len(values) >= 5:
+            unit = unit.lower()
+            # sample/ annonce "uS" (en-tête ET record_map) alors que ses valeurs
+            # brutes (~ -1,9e6) sont des µV, comme dans la release Hugging Face
+            # qui annonce "uV". Une conductance cutanée réelle reste < 100 µS.
+            if unit in ("us", "µs", "μs") and np.median(np.abs(values)) > 1000:
+                unit = "uv"
+            if unit in ("uv", "µv", "μv"):
+                # Table tension -> résistance (SenseBox ANT Neuro). ATTENTION :
+                # source introuvable dans bdf_loader.py, les .record_map et le
+                # Dataset Paper ; à confirmer auprès des mentors HABS.
+                voltage_v = [-2.14, -1.99755, -1.59528, .0167, 1.70074, 2.00199]
+                resistance_kohm = [1000, 500, 250, 125, 50, 25]
+                resistance = np.interp(values / 1e6, voltage_v, resistance_kohm)
+                us = 1000 / resistance
+            elif unit in ("us", "µs", "μs"):
+                us = values
+            else:
+                us = None
+            if us is not None:
+                output["gsr_median_us"] = float(np.median(us))
+                output["gsr_std_us"] = float(np.std(us))
+                x = np.arange(len(us), dtype=float) / fs
+                x -= x.mean()
+                output["gsr_slope_us_s"] = float(
+                    np.dot(x, us - us.mean()) / max(np.dot(x, x), 1e-12))
+    resp = raw.get("resp")
+    if resp is not None:
+        values, fs, _ = resp
+        if np.isfinite(values).all() and len(values) > 3 * fs:
+            output["resp_std"] = float(np.std(values))
+            freqs, power = welch(values, fs=fs,
+                                 nperseg=min(len(values), round(4 * fs)))
+            mask = (freqs >= .1) & (freqs <= .6)
+            output["resp_slow_power"] = float(np.trapezoid(
+                power[mask], x=freqs[mask]))
+    return output
+
+
+# Rôle : constituer une ligne de caractéristiques pour une fenêtre de signaux.
+# Méthode : on garde les blocs EEG et physiologie indépendants, puis on ajoute
+# leurs valeurs dans l'ordre fixe des colonnes. Le modèle peut ainsi être
+# entraîné avec EEG seul ou avec l'ensemble, sans modifier la lecture BDF.
+def featurize_window(reader, layout: dict, start_s: float, seconds: float) -> dict:
+    raw = read_window(reader, layout, start_s, seconds)
+    f = eeg_features(raw["eeg"], raw["eeg_names"], raw["eeg_fs"])
+    f.update(physiological_features(raw))
+    return f
+
+
+# Rôle : convertir les valeurs de temps et les identifiants de jour de
+# différentes tables vers un format comparable (ex. day-1, day1, 1 -> 1).
+# Méthode : on extrait les chiffres de façon défensive ; les valeurs absentes
+# donnent une chaîne vide, qui ne pourra pas être appariée par erreur.
+def normal_day(x) -> str:
+    if pd.isna(x):
+        return ""
+    found = re.search(r"\d+", str(x))
+    return str(int(found.group())) if found else ""
+
+
+# Rôle : retrouver les événements et leur origine temporelle dans le segment.
+# Méthode : le JSON HABS exprime les onsets relativement à la session complète.
+# On soustrait dataset_export.segments[task].metadata_time_origin_s avant de
+# découper un BDF propre à la tâche. L'absence d'alignement fait abandonner la
+# session plutôt que d'inventer un temps.
+def session_events(bdf: Path, task: str) -> list[tuple[dict, float]]:
+    session_name = bdf.name.split("_task-")[0] + "_metadata.json"
+    meta_path = bdf.with_name(session_name)
+    if not meta_path.exists():
+        return []
+    d = json.loads(meta_path.read_text(encoding="utf-8"))
+    segment = d.get("dataset_export", {}).get("segments", {}).get(task)
+    if not segment or segment.get("file") != bdf.name:
+        return []
+    try:
+        origin = float(segment["metadata_time_origin_s"])
+        duration = float(segment["duration_s"])
+    except (ValueError, KeyError, TypeError):
+        return []
+    events = []
+    for e in d.get("events", []):
+        if task == "emotion-video" and e.get("trial_type") != "emotion_video":
+            continue
+        if task == "artefact" and e.get("trial_type") != "artefact":
+            continue
+        onset = float(e.get("onset_s", -1)) - origin
+        event_duration = float(e.get("duration_s") or 0)
+        if onset >= -0.02 and onset + min(event_duration, 2) <= duration + .02:
+            events.append((e, max(onset, 0)))
+    return events
+
+
+# Rôle : choisir une fenêtre physiologiquement stable dans un événement.
+# Méthode : on ignore la première seconde lorsque la durée le permet pour
+# réduire les transitions vidéo/consignes. On s'assure qu'il reste au moins
+# 2 secondes, que la fenêtre tient dans le BDF, et on retourne les secondes
+# relatives AU SEGMENT, sans toucher aux marqueurs de la session entière.
+def choose_window(onset: float, event_duration: float,
+                  recording_duration: float) -> tuple[float, float] | None:
+    delay = 1.0 if event_duration >= 4.5 else 0.0
+    start = onset + delay
+    seconds = min(WINDOW_SECONDS, event_duration - delay,
+                  recording_duration - start - .03)
+    if seconds < 2.5:
+        return None
+    return max(0.0, start), seconds
+
+
+# Rôle : explorer le sample/ sans inventer des labels d'émotion inexistants.
+# Méthode : on lit au maximum deux BDF par tâche resting-state / artefact,
+# découpe les événements documentés et écrit une ligne par fenêtre. Ce mode
+# permet immédiatement de comparer les rythmes alpha, ECG, GSR, respiration,
+# la qualité des données et les consignes d'artefacts du sujet P001.
+def explore_unlabeled(data_dir: Path) -> list[dict]:
+    import pyedflib
+
+    rows = []
+    for task in ("resting-state", "artefact"):
+        paths = sorted(data_dir.glob(f"{SOURCE}/P*/P*_task-{task}_*.bdf"))
+        for bdf in paths[:MAX_DEMO_FILES]:
+            print(f"[DEMO] {task}: {bdf.name}", flush=True)
+            try:
+                with pyedflib.EdfReader(str(bdf)) as reader:
+                    layout = sensor_layout(bdf, reader)
+                    seconds_total = float(reader.getFileDuration())
+                    items = session_events(bdf, task)[:MAX_DEMO_EVENTS]
+                    if not items:
+                        items = [({"instruction_text": "fenêtre sans marqueur",
+                                   "duration_s": min(10, seconds_total)}, 0.0)]
+                    for e, onset in items:
+                        w = choose_window(onset, float(e.get("duration_s") or 0),
+                                          seconds_total)
+                        if w is None:
+                            continue
+                        try:
+                            feat = featurize_window(reader, layout, *w)
+                            rows.append({"participant": bdf.parent.name,
+                                         "recording": bdf.stem, "task": task,
+                                         "instruction": e.get("instruction_text", ""),
+                                         "onset_s": round(w[0], 3), **feat})
+                        except (ValueError, OSError) as exc:
+                            print(f"  [SKIP fenêtre] {exc}")
+            except (OSError, ValueError, FileNotFoundError) as exc:
+                print(f"  [SKIP BDF] {exc}")
+    return rows
+
+
+# Rôle : construire un dictionnaire de labels SANS divulguer les labels au
+# calcul des caractéristiques.
+# Méthode : on utilise la clé (participant, jour, start_marker, nom du fichier
+# vidéo). Les doublons sont considérés comme ambigus et supprimés; les essais
+# flagged_outliers=1 et les labels TESTSUBJECT/manquants sont exclus. On ne
+# remplace jamais le label final par l'étiquette de la vidéo ou une heuristique.
+# Cible : final_emotion_label (TARGET=emotion) ou valence auto-rapportée
+# binarisée (TARGET=valence) : "high" si > 5, "low" si < 5 ; la note 5, milieu
+# neutre de l'échelle 1-9, est exclue plutôt qu'attribuée arbitrairement.
+def target_label(row: dict) -> str | None:
+    if TARGET == "valence":
+        v = pd.to_numeric(row.get("rating_valence"), errors="coerce")
+        if pd.isna(v) or v == VALENCE_MIDPOINT:
+            return None
+        return "high" if v > VALENCE_MIDPOINT else "low"
+    return str(row["final_emotion_label"]).strip().lower()
+
+
+def index_labels(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    df = pd.read_csv(path, na_values=["TESTSUBJECT"], low_memory=False)
+    required = {"participant_id", "day", "video", "start_marker",
+                "final_emotion_label"} | ({"rating_valence"} if TARGET == "valence" else set())
+    if not required.issubset(df.columns):
+        print("[LABELS] colonnes obligatoires absentes")
+        return {}
+    unique = {}
+    duplicates = set()
+    for row in df.to_dict("records"):
+        if pd.isna(row.get("final_emotion_label")) or pd.isna(row.get("start_marker")):
+            continue
+        flagged = pd.to_numeric(row.get("flagged_outliers", 0), errors="coerce")
+        if pd.notna(flagged) and flagged == 1:
+            continue
+        try:
+            key = (str(row["participant_id"]).strip(), normal_day(row["day"]),
+                   int(float(row["start_marker"])),
+                   str(row["video"]).strip().lower().split("/")[-1])
+        except (ValueError, TypeError):
+            continue
+        if not key[1] or not key[3] or key[3] == "nan":
+            continue
+        label = target_label(row)
+        if label is None:
+            continue
+        if key in unique:
+            duplicates.add(key)
+        else:
+            unique[key] = label
+    for key in duplicates:
+        unique.pop(key, None)
+    print(f"[LABELS] cible={TARGET} : {len(unique)} étiquettes uniques fiables; "
+          f"{len(duplicates)} clés ambiguës exclues")
+    return unique
+
+
+# Rôle : transformer les sessions emotion-video autorisées en exemples
+# supervisés, en limitant mémoire et temps de calcul.
+# Méthode : appariement STRICT (participant, jour, code de marqueur, vidéo),
+# conversion session -> segment, lecture de 6 s par essai, extraction EEG et
+# physiologie sans regarder l'étiquette. Maximum : 12 sujets x 18 essais par
+# défaut; ces limites se changent via les variables HABS_MAX_*.
+def collect_labeled(data_dir: Path, labels: dict) -> list[dict]:
+    import pyedflib
+
+    if not labels:
+        return []
+    rows, used_participants = [], set()
+    recordings = sorted(data_dir.glob(f"{SOURCE}/P*/P*_task-emotion-video_*.bdf"))
+    for bdf in recordings:
+        participant = bdf.parent.name
+        if participant not in used_participants and len(used_participants) >= MAX_PARTICIPANTS:
+            break
+        day = normal_day(bdf.name.split("_day-")[-1].split("_")[0])
+        events = session_events(bdf, "emotion-video")
+        matches = []
+        for event, onset in events:
+            try:
+                marker = int(event.get("marker_id"))
+            except (ValueError, TypeError):
+                continue
+            video = str(event.get("media_file") or "").strip().lower().split("/")[-1]
+            label = labels.get((participant, day, marker, video))
+            if label is not None:
+                matches.append((event, onset, label))
+        if not matches:
+            continue
+        print(f"[TRAIN] {bdf.name} : {len(matches)} essais appariés")
+        try:
+            with pyedflib.EdfReader(str(bdf)) as reader:
+                layout = sensor_layout(bdf, reader)
+                duration = float(reader.getFileDuration())
+                for event, onset, label in matches[:MAX_TRIALS]:
+                    w = choose_window(onset, float(event.get("duration_s") or 0),
+                                      duration)
+                    if w is None:
+                        continue
+                    try:
+                        feat = featurize_window(reader, layout, *w)
+                        rows.append({"participant": participant,
+                                     "recording": bdf.stem,
+                                     "marker": int(event["marker_id"]),
+                                     "video": event.get("media_file"),
+                                     "label": label, **feat})
+                        used_participants.add(participant)
+                    except (ValueError, OSError) as exc:
+                        print(f"  [SKIP essai] {exc}")
+        except (OSError, ValueError, FileNotFoundError) as exc:
+            print(f"  [SKIP session] {exc}")
+    return rows
+
+
+# Rôle : séparer l'entraînement et l'évaluation par PARTICIPANT, jamais par
+# essai aléatoire individuel.
+# Méthode : tous les enregistrements d'un individu restent dans un seul côté
+# du découpage. Le test est soit fixé (HABS_TEST_PARTICIPANTS), soit tiré par
+# un RNG à graine fixe. Il faut >= 2 participants d'entraînement pour que la
+# validation croisée leave-one-participant-out ait au moins deux plis.
+def participant_split(rows: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+    people = sorted(set(str(r["participant"]) for r in rows))
+    if TEST_PARTICIPANTS:
+        held_out = set(TEST_PARTICIPANTS) & set(people)
+        missing = sorted(set(TEST_PARTICIPANTS) - held_out)
+        if missing:
+            raise ValueError(f"Participants de test sans essai étiqueté : {missing}")
+    else:
+        if len(people) < 3:
+            raise ValueError("Il faut >= 3 participants distincts (2 train + 1 test)")
+        order = np.random.default_rng(SEED).permutation(people)
+        held_out = set(order[:max(1, round(.25 * len(people)))])
+    if len(set(people) - held_out) < 2:
+        raise ValueError("Il faut >= 2 participants d'entraînement pour la validation croisée")
+    train = np.asarray([i for i, r in enumerate(rows)
+                        if str(r["participant"]) not in held_out], dtype=int)
+    test = np.asarray([i for i, r in enumerate(rows)
+                       if str(r["participant"]) in held_out], dtype=int)
+    return train, test
+
+
+# Rôle : validation croisée par participant où CHAQUE sujet est testé une fois
+# (protocole des plis fixes de HABS sur DEAP).
+# Méthode : participants mélangés avec la graine SEED, répartis en FOLDS plis
+# de tailles égales à 1 près ; chaque pli sert une fois de test, les autres
+# d'entraînement. Il faut >= 2 participants d'entraînement dans chaque pli.
+def participant_folds(rows: list[dict], k: int | None = None) -> list[tuple[np.ndarray, np.ndarray]]:
+    k = k or FOLDS
+    people = sorted(set(str(r["participant"]) for r in rows))
+    order = np.random.default_rng(SEED).permutation(people)
+    splits = []
+    for held in np.array_split(order, k):
+        held = set(held)
+        if len(set(people) - held) < 2 or not held:
+            raise ValueError(f"{k} plis impossibles avec {len(people)} participants")
+        splits.append((np.asarray([i for i, r in enumerate(rows)
+                                   if str(r["participant"]) not in held], dtype=int),
+                       np.asarray([i for i, r in enumerate(rows)
+                                   if str(r["participant"]) in held], dtype=int)))
+    return splits
+
+
+# Rôle : entraîner une référence légère sans changer requirements.txt.
+# Méthode : imputation des NaN PAR LA MÉDIANE D'ENTRAÎNEMENT, normalisation
+# PAR LES SEULES STATISTIQUES DU TRAIN, régression ridge sur les labels one-hot
+# et normalisation softmax des scores. Les scores ne sont PAS des probabilités
+# calibrées. Aucun label de test ne sert à calculer ces transformations.
+def ridge_scores(train_rows: list[dict], test_rows: list[dict],
+                 cols: list[str], alpha: float = 8.0) -> tuple[np.ndarray, list[str]]:
+    xtr = np.asarray([[r.get(c, np.nan) for c in cols] for r in train_rows], float)
+    xte = np.asarray([[r.get(c, np.nan) for c in cols] for r in test_rows], float)
+    xtr[~np.isfinite(xtr)] = np.nan
+    xte[~np.isfinite(xte)] = np.nan
+    count = np.sum(np.isfinite(xtr), axis=0)
+    sorted_vals = np.where(np.isfinite(xtr), xtr, np.nan)
+    # Pas de RuntimeWarning pour les colonnes totalement manquantes.
+    median = np.asarray([np.median(sorted_vals[np.isfinite(sorted_vals[:, j]), j])
+                         if count[j] else 0 for j in range(len(cols))])
+    xtr = np.where(np.isfinite(xtr), xtr, median)
+    xte = np.where(np.isfinite(xte), xte, median)
+    mu = xtr.mean(axis=0)
+    sd = xtr.std(axis=0)
+    sd = np.where(sd > 1e-8, sd, 1.0)
+    xtr = np.clip((xtr - mu) / sd, -5, 5)
+    xte = np.clip((xte - mu) / sd, -5, 5)
+    xtr = np.column_stack([np.ones(len(xtr)), xtr])
+    xte = np.column_stack([np.ones(len(xte)), xte])
+    labels = sorted(set(r["label"] for r in train_rows))
+    y = np.asarray([[float(r["label"] == label) for label in labels]
+                    for r in train_rows])
+    # Ridge, intercept non pénalisé ; alpha choisi par validation croisée.
+    reg = np.eye(xtr.shape[1]) * alpha
+    reg[0, 0] = 0.0
+    w = np.linalg.solve(xtr.T @ xtr + reg, xtr.T @ y)
+    scores = (xte @ w)
+    scores -= scores.max(axis=1, keepdims=True)
+    scores = np.exp(np.clip(scores, -50, 0))
+    scores /= scores.sum(axis=1, keepdims=True)
+    return scores, labels
+
+
+# ---------------------------------------------------------------------------
+# Noyau NOESIS : port de hackathon_agent_lab/noesis_policy_agent/noesis_core.py
+# Une relation (id, source, cible) est elle-même un nœud, donc attaquable.
+# ---------------------------------------------------------------------------
+STATE_LABELS = {(1, 0): "IN", (0, 1): "OUT", (0, 0): "UNDEC", (1, 1): "BOTH"}
+
+
+# Rôle : encoder STRUCTURELLEMENT la valeur des prémisses (Définition 22).
+# Méthode : chaque prémisse p est attaquée par completion:not:p ; si p est
+# affirmée, completion:sigma:p attaque à son tour completion:not:p. Ainsi p
+# finit IN si affirmée, OUT sinon, sans figer d'état à la main. Les prémisses
+# doivent être des entités non attaquées (condition du Théorème 23).
+def closed_completion(nodes, relations, premises, asserted):
+    nodes, rels = set(nodes), list(relations)
+    for rid, src, dst in rels:
+        nodes.update((rid, src, dst))
+    premises, asserted = set(premises), set(asserted)
+    if not asserted <= premises or not premises <= nodes:
+        raise ValueError("Les prémisses affirmées doivent être déclarées dans le graphe")
+    if premises & ({r[0] for r in rels} | {r[2] for r in rels}):
+        raise ValueError("Les prémisses doivent être des entités non attaquées")
+    for p in sorted(premises):
+        neg, attack, assertion, defence = (f"completion:{k}:{p}"
+                                           for k in ("not", "alpha", "sigma", "beta"))
+        nodes.update((neg, attack))
+        rels.append((attack, neg, p))
+        if p in asserted:
+            nodes.update((assertion, defence))
+            rels.append((defence, assertion, neg))
+    return nodes, rels
+
+
+# Rôle : calculer le plus petit point fixe booléen NOESIS depuis (0, 0).
+# Méthode : eff(r) = I(source) ET I(r) ; dis(r) = O(source) OU O(r) ;
+# Acc(t) = ET des attaques neutralisées (vide = 1) ; Rej(t) = OU des attaques
+# efficaces ; I' = I OU Acc, O' = O OU Rej. Borne : 2*|nœuds|+1 itérations.
+def solve_fixed_point(nodes, relations) -> tuple[dict, int, bool]:
+    nodes = set(nodes)
+    for rid, src, dst in relations:
+        nodes.update((rid, src, dst))
+    incoming = {n: [] for n in nodes}
+    for rid, src, dst in relations:
+        incoming[dst].append((rid, src))
+    state = {n: (0, 0) for n in nodes}
+    limit = 2 * len(nodes) + 1
+    for step in range(1, limit + 1):
+        new = {}
+        for node, inc in incoming.items():
+            acc = all(state[s][1] or state[r][1] for r, s in inc)
+            rej = any(state[s][0] and state[r][0] for r, s in inc)
+            i, o = state[node]
+            new[node] = (int(i or acc), int(o or rej))
+        if new == state:
+            return new, step, True
+        state = new
+    return state, limit, False
+
+
+# Rôle : appliquer le noyau à un graphe dont les faits sont des prémisses.
+# Méthode : faits vrais = prémisses affirmées, faits faux = prémisses non
+# affirmées, puis complétion close et point fixe. Les nœuds techniques
+# completion:* sont retirés de la sortie pour garder une trace lisible.
+def noesis_fixed_point(nodes: set[str], relations: list[tuple[str, str, str]],
+                       facts: dict[str, bool]) -> dict:
+    asserted = {k for k, v in facts.items() if v}
+    graph_nodes, rels = closed_completion(set(nodes) | set(facts), relations,
+                                          set(facts), asserted)
+    states, iterations, reached = solve_fixed_point(graph_nodes, rels)
+    return {"states": {n: STATE_LABELS[v] for n, v in sorted(states.items())
+                       if not n.startswith("completion:")},
+            "iterations": iterations, "fixed_point_reached": reached}
+
+
+# ---------------------------------------------------------------------------
+# Apprentissage de règles et d'exceptions : port de
+# hackathon_agent_lab/noesis_policy_agent/rule_learning.py + knowledge.py
+# ---------------------------------------------------------------------------
+
+# Rôle : proposer les prédicats candidats d'une colonne numérique.
+# Méthode (identique au lab) : <= 8 valeurs distinctes -> chaque valeur sauf
+# la plus grande sert de seuil ; sinon les valeurs aux positions 25/50/75 %
+# de la liste triée des valeurs distinctes. Chaque seuil donne "<=" et ">".
+# Écart assumé : le lab trie avec key=str (ordre lexicographique, donc
+# "10" < "9") ; ici le tri est numérique, ce qui est l'intention déclarée.
+def candidate_predicates(table: np.ndarray, features: list[str]) -> list[tuple]:
+    predicates = []
+    for j, field in enumerate(features):
+        unique = np.unique(table[np.isfinite(table[:, j]), j])
+        if not len(unique):
+            continue
+        if len(unique) <= 8:
+            thresholds = unique[:-1]
+        else:
+            positions = sorted({max(0, min(len(unique) - 2, round((len(unique) - 1) * q)))
+                                for q in (.25, .5, .75)})
+            thresholds = unique[positions]
+        for t in thresholds:
+            predicates += [(field, "lte", float(t)), (field, "gt", float(t))]
+    return predicates
+
+
+# Rôle : tester une condition ; une valeur absente (NaN) ne la satisfait
+# jamais, comme un champ manquant dans le lab (monde clos).
+def condition_holds(condition: dict, facts: dict) -> bool:
+    value = float(facts.get(condition["field"], np.nan))
+    if not np.isfinite(value):
+        return False
+    return value <= condition["value"] if condition["op"] == "lte" else value > condition["value"]
+
+
+def logit(p: float) -> float:
+    p = min(max(float(p), 1e-3), 1 - 1e-3)
+    return float(np.log(p / (1 - p)))
+
+
+# Rôle : apprendre des règles conjonctives transparentes ET leurs exceptions.
+# Méthode : on énumère les conjonctions de 1 à max_conditions prédicats sur
+# des colonnes distinctes ; une règle "conditions -> classe" est candidate si
+# support >= min_support et précision empirique >= min_precision. Par classe,
+# on garde les max_per_class meilleures (support positif, précision, moins de
+# conditions). Exception = priorité de spécificité : une règle de conclusion
+# différente, dont les lignes couvertes forment un sous-ensemble STRICT de
+# celles d'une règle plus générale, avec une précision au moins égale, gagne
+# contre elle. Les classes d'une cible unique sont mutuellement exclusives.
+# Les identifiants de colonnes (participant, vidéo, marqueur) sont exclus :
+# le marqueur code l'émotion de la vidéo et créerait une fuite directe.
+# Si subjects est fourni, chaque candidate doit en plus passer le filtre de
+# stabilité inter-sujets (HABS v27.1, constantes STABILITY) : une règle qui
+# ne décrit qu'un participant est rejetée avant le classement. Chaque règle
+# reçoit aussi le poids empirique v27 : clip((logit(précision) - logit(prior))
+# * sqrt(support / n), 0.05, 3), utilisé seulement par la lecture rule_score.
+def learn_rules(rows: list[dict], features: list[str], target: str,
+                line_numbers: list[int], min_support: int = RULE_MIN_SUPPORT,
+                min_precision: float = RULE_MIN_PRECISION,
+                subjects: list[str] | None = None) -> dict:
+    table = np.asarray([[r.get(c, np.nan) for c in features] for r in rows], float)
+    table[~np.isfinite(table)] = np.nan
+    y = np.asarray([str(r[target]) for r in rows])
+    classes = sorted(set(y))
+    y_idx = np.searchsorted(classes, y)
+    prior = np.bincount(y_idx, minlength=len(classes)) / len(y)
+    if subjects is not None:
+        names = sorted(set(subjects))
+        s_idx = np.searchsorted(names, np.asarray(subjects))
+        n_s = len(names)
+        s_prior = np.zeros((n_s, len(classes)))
+        np.add.at(s_prior, (s_idx, y_idx), 1)
+        s_prior /= np.maximum(s_prior.sum(axis=1, keepdims=True), 1)
+        need = min(n_s, max(STABILITY["min_subject_floor"],
+                            int(np.ceil(STABILITY["min_subject_fraction"] * n_s))))
+    rejects = 0
+    predicates = candidate_predicates(table, features)
+    column = {f: j for j, f in enumerate(features)}
+    with np.errstate(invalid="ignore"):
+        masks = [table[:, column[f]] <= t if op == "lte" else table[:, column[f]] > t
+                 for f, op, t in predicates]
+    candidates = []
+    for size in range(1, RULE_MAX_CONDITIONS + 1):
+        for combo in itertools.combinations(range(len(predicates)), size):
+            if len({predicates[i][0] for i in combo}) != size:
+                continue
+            matched = np.logical_and.reduce([masks[i] for i in combo])
+            support = int(matched.sum())
+            if support < min_support:
+                continue
+            counts = np.bincount(y_idx[matched], minlength=len(classes))
+            for k in np.flatnonzero(counts / support >= min_precision):
+                positives = matched & (y_idx == k)
+                stability = None
+                if subjects is not None:
+                    sup_s = np.bincount(s_idx[matched], minlength=n_s)
+                    pos_s = np.bincount(s_idx[positives], minlength=n_s)
+                    hit = sup_s > 0
+                    better = pos_s[hit] / sup_s[hit] > s_prior[hit, k]
+                    loo_sup = support - sup_s          # sans chaque sujet du train
+                    loo_ok = (loo_sup >= min_support) & (
+                        counts[k] - pos_s >= min_precision * loo_sup)
+                    stability = {"affected_subjects": int(hit.sum()), "required_subjects": need,
+                                 "improving_subjects": int(better.sum()),
+                                 "improving_fraction": round(float(better.mean()), 4),
+                                 "jackknife_valid_fraction": round(float(loo_ok.mean()), 4)}
+                    if not (hit.sum() >= need
+                            and better.sum() >= min(STABILITY["min_improving_subjects"], n_s)
+                            and better.mean() >= STABILITY["min_improving_fraction"]
+                            and loo_ok.mean() >= STABILITY["min_jackknife_fraction"]):
+                        rejects += 1
+                        continue
+                precision = float(counts[k] / support)
+                weight = np.clip(max(0.0, logit(precision) - logit(prior[k]))
+                                 * np.sqrt(support / len(y)), .05, 3.0)
+                conditions = [{"field": predicates[i][0], "op": predicates[i][1],
+                               "value": predicates[i][2]} for i in combo]
+                signature = repr((classes[k], sorted((c["field"], c["op"], repr(c["value"]))
+                                                     for c in conditions)))
+                candidates.append({
+                    "id": "R_" + hashlib.sha1(signature.encode()).hexdigest()[:10],
+                    "conditions": conditions, "conclusion": classes[k],
+                    "source": {"type": "labeled_features (cf. dataset.feature_table)",
+                               "target_column": target,
+                               "supporting_rows": [line_numbers[i] for i in np.flatnonzero(positives)],
+                               "matched_rows": [line_numbers[i] for i in np.flatnonzero(matched)]},
+                    "quality": {"support": support, "positive_support": int(counts[k]),
+                                "empirical_precision": round(precision, 6),
+                                "weight": round(float(weight), 6)},
+                    **({"subject_stability": stability} if stability else {}),
+                    "_matched": matched})
+    retained = []
+    for conclusion in classes:
+        group = [r for r in candidates if r["conclusion"] == conclusion]
+        group.sort(key=lambda r: (r["quality"]["positive_support"],
+                                  r["quality"]["empirical_precision"],
+                                  -len(r["conditions"])), reverse=True)
+        retained += group[:RULE_MAX_PER_CLASS]
+    priorities = {}
+    for strong in retained:
+        for weak in retained:
+            if strong["conclusion"] == weak["conclusion"]:
+                continue
+            s, w = strong["_matched"], weak["_matched"]
+            strict_subset = s.any() and not (s & ~w).any() and s.sum() < w.sum()
+            if strict_subset and (strong["quality"]["empirical_precision"]
+                                  >= weak["quality"]["empirical_precision"]):
+                pid = f"P_{strong['id']}_OVER_{weak['id']}"
+                priorities[pid] = {"id": pid, "stronger": strong["id"], "weaker": weak["id"],
+                                   "conditions": strong["conditions"],
+                                   "source": {"type": "learned_specificity_heuristic"}}
+    for rule in retained:
+        rule.pop("_matched")
+    return {"rules": retained, "priorities": list(priorities.values()),
+            "conflict_groups": [classes] if len(classes) > 1 else [],
+            "dataset": {"rows": len(rows), "features": features, "target_column": target,
+                        "candidate_predicates": len(predicates),
+                        "candidate_rules": len(candidates),
+                        "subject_stability": STABILITY if subjects is not None else None,
+                        "stability_rejects": rejects,
+                        "min_support": min_support, "min_precision": min_precision,
+                        "max_conditions": RULE_MAX_CONDITIONS,
+                        "max_rules_per_class": RULE_MAX_PER_CLASS}}
+
+
+# Rôle : décider d'un cas par le point fixe NOESIS sur les règles apprises.
+# Méthode (port de build_argumentation_graph / reason_over_knowledge) :
+# chaque règle est un argument arg:R attaqué par sa prémisse inapplicable:R,
+# affirmée si ses conditions ne tiennent pas. Deux règles de conclusions
+# différentes s'attaquent mutuellement. Une priorité applicable (ses
+# conditions tiennent et ses deux règles s'appliquent) attaque l'ATTAQUE de
+# la règle faible contre la forte. Complétion close, puis point fixe.
+# Une seule conclusion acceptée -> SUPPORTED ; aucune -> UNDECIDED ;
+# plusieurs -> INCONSISTENT. Les deux derniers cas valent abstention.
+# Le graphe est restreint aux règles applicables et aux priorités entre
+# elles : une règle inapplicable finit OUT (sa prémisse affirmée n'est jamais
+# neutralisée) et ses attaques ne sont alors jamais efficaces. Résultat
+# identique au graphe complet du lab (vérifié sur 12 bases apprises, avec et
+# sans exceptions), 50 à 80 fois plus rapide : indispensable aux permutations.
+def reason_with_rules(knowledge: dict, facts: dict) -> dict:
+    applicable = {r["id"] for r in knowledge["rules"]
+                  if all(condition_holds(c, facts) for c in r["conditions"])}
+    rules = [r for r in knowledge["rules"] if r["id"] in applicable]
+    prefs = [p for p in knowledge["priorities"]
+             if {p["stronger"], p["weaker"]} <= applicable]
+    nodes = {f"arg:{r['id']}" for r in rules}
+    relations, premises, asserted = [], set(), set()
+    for rule in rules:
+        premise = f"inapplicable:{rule['id']}"
+        nodes.add(premise)
+        premises.add(premise)
+        if rule["id"] not in applicable:
+            asserted.add(premise)
+        relations.append((f"applicability:{rule['id']}", premise, f"arg:{rule['id']}"))
+    for i, left in enumerate(rules):
+        for right in rules[i + 1:]:
+            if left["conclusion"] != right["conclusion"]:
+                for a, b in ((left, right), (right, left)):
+                    relations.append((f"atk:{a['id']}->{b['id']}",
+                                      f"arg:{a['id']}", f"arg:{b['id']}"))
+    active = []
+    for pref in prefs:
+        premise = f"pref:{pref['id']}"
+        nodes.add(premise)
+        premises.add(premise)
+        if (all(condition_holds(c, facts) for c in pref["conditions"])
+                and {pref["stronger"], pref["weaker"]} <= applicable):
+            asserted.add(premise)
+            active.append(pref["id"])
+        relations.append((f"meta:{pref['id']}", premise,
+                          f"atk:{pref['weaker']}->{pref['stronger']}"))
+    nodes, relations = closed_completion(nodes, relations, premises, asserted)
+    states, iterations, reached = solve_fixed_point(nodes, relations)
+    traces = [{"rule_id": r["id"], "conclusion": r["conclusion"],
+               "state": STATE_LABELS[states[f"arg:{r['id']}"]],
+               "quality": r["quality"]}
+              for r in rules if r["id"] in applicable]
+    accepted = sorted({t["conclusion"] for t in traces if t["state"] == "IN"})
+    status = ("SUPPORTED" if len(accepted) == 1 else
+              "UNDECIDED" if not accepted else "INCONSISTENT")
+    effective = [p for p in active if states[f"pref:{p}"][0] and states[f"meta:{p}"][0]]
+    return {"status": status,
+            "decision": accepted[0] if status == "SUPPORTED" else "ABSTAIN",
+            "accepted_conclusions": accepted, "applicable_rules": traces,
+            "applicable_priorities": active, "effective_priorities": effective,
+            "fixed_point_reached": reached, "fixed_point_iterations": iterations}
+
+
+# Rôle : faire fonctionner le moteur NOESIS même avec le seul sample HABS,
+# qui ne contient aucune étiquette d'émotion ni BDF emotion-video.
+# Méthode : les métriques EEG produisent trois constats (amplitudes anormales,
+# canaux plats, forte énergie haute fréquence). Chaque constat attaque le
+# nœud "signal_usable". Le constat "signal_clean" permet des méta-attaques
+# contre les attaques de qualité lorsqu'elles ne sont pas fondées. Les états
+# IN/OUT/BOTH/UNDEC proviennent du point fixe et sont enregistrés avec les
+# règles actives. Ce diagnostic est UNE HEURISTIQUE DE TRI, non une vérité
+# physiologique ni une étiquette d'émotion.
+def reason_signal_quality(example: dict) -> dict:
+    p2p = float(example.get("eeg_bad_channel_fraction", np.nan))
+    flat = float(example.get("eeg_flat_channel_fraction", np.nan))
+    muscle = float(example.get("eeg_muscle_index", np.nan))
+    finite = bool(np.isfinite([p2p, flat, muscle]).all())
+    facts = {
+        "abnormal_amplitude": not finite or p2p > .30,
+        "flat_electrodes": not finite or flat > .25,
+        "muscle_contamination": not finite or muscle > MUSCLE_THRESHOLD,
+        "signal_clean": (finite and p2p <= .30 and flat <= .25
+                         and muscle <= MUSCLE_THRESHOLD),
+    }
+    relation = [
+        ("attack_amplitude", "abnormal_amplitude", "signal_usable"),
+        ("attack_flat", "flat_electrodes", "signal_usable"),
+        ("attack_hf", "muscle_contamination", "signal_usable"),
+        ("meta_amplitude", "signal_clean", "attack_amplitude"),
+        ("meta_flat", "signal_clean", "attack_flat"),
+        ("meta_hf", "signal_clean", "attack_hf"),
+    ]
+    solved = noesis_fixed_point({"signal_usable"}, relation, facts)
+    verdict = solved["states"]["signal_usable"]
+    return {
+        "assessment": "QUALITY_OK" if verdict == "IN" else "QUALITY_REVIEW",
+        "logical_status": verdict,
+        "facts": facts,
+        "logic": solved,
+        "edges": [{"node": rid, "source": src, "target": dst}
+                  for rid, src, dst in relation],
+    }
+
+
+# Rôle : construire un graphe reifié retraçant pourquoi une prédiction
+# automatique est acceptée ou refusée.
+# Méthode : les faits sont des tests explicites sur (i) anomalie EEG, (ii)
+# score maximal, (iii) écart entre les deux meilleurs scores. Une preuve
+# d'artefact attaque la décision; une méta-attaque issue du signal propre
+# peut neutraliser l'ARÊTE de qualité, mais jamais le contrôle de marge. Si
+# les preuves se contredisent, ou si l'acceptation n'est pas IN, on s'abstient.
+# Les seuils sont expérimentaux, NON validés cliniquement.
+def reason_prediction(scores: np.ndarray, labels: list[str],
+                      example: dict) -> dict:
+    ranking = np.argsort(scores)[::-1]
+    first = int(ranking[0])
+    second = int(ranking[1]) if len(ranking) > 1 else None
+    top = str(labels[first])
+    alternative = str(labels[second]) if second is not None else "none"
+    score = float(scores[first])
+    margin = score - (float(scores[second]) if second is not None else 0)
+    bad_fraction = float(example.get("eeg_bad_channel_fraction", 1.0))
+    flat_fraction = float(example.get("eeg_flat_channel_fraction", 1.0))
+    muscle = float(example.get("eeg_muscle_index", 1.0))
+    bad_quality = (not all(np.isfinite((bad_fraction, flat_fraction, muscle)))
+                   or bad_fraction > .30 or flat_fraction > .25
+                   or muscle > MUSCLE_THRESHOLD)
+    low_margin = (second is not None and margin < .06)
+    low_score = score < max(.16, 1.4 / len(labels))
+    strong_margin = not low_margin
+    facts = {"poor_eeg_quality": bad_quality,
+             "clean_eeg_quality": not bad_quality,
+             "ambiguous_margin": low_margin,
+             "weak_model_score": low_score,
+             "decisive_margin": strong_margin}
+    top_node = "candidate_top"
+    alt_node = "candidate_alternative"
+    relation = [
+        ("attack_quality_top", "poor_eeg_quality", top_node),
+        ("attack_quality_alt", "poor_eeg_quality", alt_node),
+        ("attack_margin_top", "ambiguous_margin", top_node),
+        ("attack_margin_alt", "ambiguous_margin", alt_node),
+        ("attack_score_top", "weak_model_score", top_node),
+        ("attack_decisive_alt", "decisive_margin", alt_node),
+        # Exceptions de second ordre : les attaques sont elles-mêmes des nœuds.
+        ("meta_quality_top", "clean_eeg_quality", "attack_quality_top"),
+        ("meta_quality_alt", "clean_eeg_quality", "attack_quality_alt"),
+    ]
+    graph = noesis_fixed_point({top_node, alt_node}, relation, facts)
+    top_status = graph["states"][top_node]
+    alt_status = graph["states"][alt_node]
+    accepted = (graph["fixed_point_reached"] and not bad_quality
+                and not low_margin and not low_score
+                and top_status == "IN" and alt_status == "OUT")
+    return {"raw_prediction": top, "alternative": alternative,
+            "score_uncalibrated": round(score, 5),
+            "margin": round(margin, 5),
+            "final_decision": top if accepted else "ABSTAIN",
+            "why": ("ACCEPTED" if accepted else
+                    "POOR_QUALITY" if bad_quality else
+                    "LOW_MARGIN" if low_margin else
+                    "LOW_SCORE" if low_score else "LOGICAL_CONFLICT"),
+            "logic": graph, "facts": facts,
+            "edges": [{"node": rid, "source": src, "target": dst}
+                      for rid, src, dst in relation]}
+
+
+# Rôle : compter les classifications correctes, sans exclure les erreurs.
+def accuracy(preds, truth) -> float:
+    return round(float(np.mean(np.asarray(preds) == np.asarray(truth))), 4)
+
+
+# Rôle : ROC-AUC binaire sans dépendance supplémentaire.
+# Méthode : statistique de Mann-Whitney sur rangs moyens (ex aequo comptés
+# pour moitié) ; 0,5 si une seule classe est présente (convention HABS v27).
+def auc_score(positive, score) -> float:
+    positive = np.asarray(positive, bool)
+    n_pos, n_neg = int(positive.sum()), int((~positive).sum())
+    if not n_pos or not n_neg:
+        return 0.5
+    ranks = rankdata(score)
+    return float((ranks[positive].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
+
+
+# Rôle : métriques par sujet du protocole HABS (v24.3) pour la valence.
+# Méthode : par participant de test, AUC du score HIGH et balanced accuracy
+# au point de fonctionnement « prior du train » : rang centile intra-sujet
+# (ex aequo moyennés), HIGH si centile > 1 - p_train, p_train étant la
+# prévalence moyenne de HIGH chez les sujets d'entraînement. Aucun seuil
+# n'est ajusté sur le test ; on rapporte la MOYENNE sur les sujets.
+def subject_metrics(test: list[dict], score: np.ndarray, p_train: float) -> dict:
+    people = np.asarray([r["participant"] for r in test])
+    truth = np.asarray([r["label"] == "high" for r in test])
+    per = {}
+    for person in sorted(set(people)):
+        ix = people == person
+        pred = (rankdata(score[ix]) - .5) / ix.sum() > 1 - p_train
+        recalls = [float(np.mean(pred[truth[ix] == c] == c)) for c in (True, False)
+                   if np.any(truth[ix] == c)]
+        per[person] = {"auc": round(auc_score(truth[ix], score[ix]), 4),
+                       "ba": round(float(np.mean(recalls)), 4), "trials": int(ix.sum())}
+    return {"mean_subject_auc": round(float(np.mean([v["auc"] for v in per.values()])), 4),
+            "mean_subject_ba": round(float(np.mean([v["ba"] for v in per.values()])), 4),
+            "per_subject": per}
+
+
+# Rôle : convertir le verdict NOESIS en score continu (lecture empirique v27).
+# Méthode : logit du prior HIGH du train + somme signée des poids des règles
+# applicables restées IN ; aucune règle IN -> score = prior. NOESIS décide
+# quelles règles survivent, les poids statistiques restent hors de NOESIS.
+def rule_score(ruled: dict, prior_high: float) -> float:
+    evidence = logit(prior_high) + sum(
+        (1.0 if t["conclusion"] == "high" else -1.0) * t["quality"]["weight"]
+        for t in ruled["applicable_rules"] if t["state"] == "IN")
+    return float(1 / (1 + np.exp(-np.clip(evidence, -30, 30))))
+
+
+# Rôle : choisir la régularisation ridge SANS jamais regarder le test.
+# Méthode : leave-one-participant-out sur les seuls participants du train.
+# Pour chaque pli et chaque alpha, on entraîne sur les autres participants et
+# on mesure l'accuracy sur le participant retiré, à côté du classifieur
+# majoritaire du pli. On retient l'alpha de meilleure moyenne ; à égalité, le
+# plus régularisé. EEG seul et multimodal ont chacun leur alpha.
+def cross_validate(train: list[dict], verbose: bool = True) -> dict:
+    sets = {"eeg_only": EEG_FEATURES, "multimodal": ALL_FEATURES}
+    folds = []
+    for person in sorted(set(r["participant"] for r in train)):
+        fit = [r for r in train if r["participant"] != person]
+        val = [r for r in train if r["participant"] == person]
+        truth = [r["label"] for r in val]
+        majority = Counter(r["label"] for r in fit).most_common(1)[0][0]
+        fold = {"held_out": person, "fit_trials": len(fit), "val_trials": len(val),
+                "majority_baseline": accuracy([majority] * len(val), truth)}
+        for name, cols in sets.items():
+            fold[name] = {}
+            for alpha in RIDGE_ALPHAS:
+                scores, labels = ridge_scores(fit, val, cols, alpha)
+                fold[name][str(alpha)] = accuracy(
+                    [labels[i] for i in np.argmax(scores, axis=1)], truth)
+        folds.append(fold)
+        if verbose:
+            print(f"[CV] pli {person} : majorité {fold['majority_baseline']}, "
+                  f"EEG {fold['eeg_only']}, multimodal {fold['multimodal']}")
+    mean = {name: {str(a): round(float(np.mean([f[name][str(a)] for f in folds])), 4)
+                   for a in RIDGE_ALPHAS} for name in sets}
+    selected = {name: max(RIDGE_ALPHAS, key=lambda a: (mean[name][str(a)], a))
+                for name in sets}
+    return {"scheme": "leave-one-participant-out sur le train uniquement",
+            "folds": folds, "mean_accuracy": mean,
+            "mean_majority_baseline": round(float(np.mean(
+                [f["majority_baseline"] for f in folds])), 4),
+            "selected_alpha": selected}
+
+
+# Rôle : retirer ce qui distingue un participant d'un autre (rythme cardiaque
+# de base, conductance, amplitude EEG liée aux impédances...) pour que modèles
+# et règles décrivent un écart à SA PROPRE référence, pas l'identité du sujet.
+# Méthode (calibration robuste de HABS v27) : (x - médiane) / (1,4826 * MAD)
+# sur tous les essais d'un même participant ; si la MAD est nulle, écart-type ;
+# constante -> 0, absente -> NaN. Les labels ne sont jamais utilisés, mais les
+# caractéristiques du participant de test le sont : calibration transductive
+# sans label, qui suppose plusieurs essais d'un sujet avant de décider.
+def normalize_by_participant(rows: list[dict]) -> list[dict]:
+    out = [dict(r) for r in rows]
+    for person in sorted(set(r["participant"] for r in rows)):
+        idx = [i for i, r in enumerate(rows) if r["participant"] == person]
+        x = np.asarray([[rows[i].get(c, np.nan) for c in ALL_FEATURES] for i in idx], float)
+        x[~np.isfinite(x)] = np.nan
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)   # colonnes toutes NaN
+            med = np.nanmedian(x, axis=0)
+            scale = 1.4826 * np.nanmedian(np.abs(x - med), axis=0)
+            scale = np.where(scale > 1e-12, scale, np.nanstd(x, axis=0))
+        z = (x - med) / np.where(scale > 1e-12, scale, 1.0)
+        for k, i in enumerate(idx):
+            out[i].update(zip(ALL_FEATURES, z[k].tolist()))
+    return out
+
+
+# Rôle : entraîner TOUS les modèles sur le train puis décider chaque essai test.
+# Méthode : ridge EEG seul et multimodal (alpha par validation croisée),
+# règles + exceptions brutes (port fidèle du lab) et mêmes règles filtrées par
+# stabilité inter-sujets (HABS v27.1), chacune décidée par le point fixe.
+def fit_and_predict(train: list[dict], test: list[dict], lines: list[int],
+                    verbose: bool = True) -> dict:
+    cv = cross_validate(train, verbose)
+    alpha = cv["selected_alpha"]
+    kb = {"raw": learn_rules(train, RULE_FEATURES, "label", lines),
+          "stable": learn_rules(train, RULE_FEATURES, "label", lines,
+                                subjects=[r["participant"] for r in train])}
+    if verbose:
+        for name, k in kb.items():
+            print(f"[REGLES {name}] {len(k['rules'])} règles et {len(k['priorities'])} "
+                  f"exceptions retenues sur {k['dataset']['candidate_rules']} candidates ; "
+                  f"{k['dataset']['stability_rejects']} rejetées pour instabilité inter-sujets")
+    return {"cv": cv, "kb": kb,
+            "eeg": ridge_scores(train, test, EEG_FEATURES, alpha["eeg_only"]),
+            "multi": ridge_scores(train, test, ALL_FEATURES, alpha["multimodal"]),
+            "ruled": {name: [reason_with_rules(k, r) for r in test] for name, k in kb.items()}}
+
+
+# Rôle : extraire, pour UN pli, les sorties par essai et les métriques par sujet.
+# Méthode : prédictions ridge, décisions et statuts des règles ; pour la
+# valence, scores HIGH continus et métriques par sujet calculées avec le
+# p_train DE CE PLI : le point de fonctionnement ne voit que son propre train.
+def fold_outputs(fit: dict, train: list[dict], test: list[dict]) -> dict:
+    out = {"y": [r["label"] for r in test],
+           "majority": [Counter(r["label"] for r in train).most_common(1)[0][0]] * len(test)}
+    for name in ("eeg", "multi"):
+        scores, labels = fit[name]
+        out[name] = [labels[i] for i in np.argmax(scores, axis=1)]
+    for name, ruled in fit["ruled"].items():
+        out[f"rules_{name}"] = [d["decision"] for d in ruled]
+        out[f"status_{name}"] = [d["status"] for d in ruled]
+    if TARGET == "valence":
+        people = sorted(set(r["participant"] for r in train))
+        p_train = float(np.mean([np.mean([r["label"] == "high" for r in train
+                                          if r["participant"] == p]) for p in people]))
+        prior = float(np.mean([r["label"] == "high" for r in train]))
+        scores = {name: fit[name][0][:, fit[name][1].index("high")] for name in ("eeg", "multi")}
+        scores.update({f"rules_{name}": np.asarray([rule_score(d, prior) for d in ruled])
+                       for name, ruled in fit["ruled"].items()})
+        out.update(p_train=round(p_train, 4), scores=scores,
+                   subjects={name: subject_metrics(test, s, p_train)["per_subject"]
+                             for name, s in scores.items()})
+    return out
+
+
+# Rôle : résumer un ou plusieurs plis par des nombres comparables entre modèles.
+# Méthode : accuracy totale (abstention = erreur) sur tous les essais de test
+# réunis ; couverture et accuracy sur décisions pour les règles ; pour la
+# valence, AUC et balanced accuracy moyennées sur TOUS les sujets testés.
+def summarize(outs: list[dict]) -> tuple[dict, dict]:
+    def cat(key):
+        return [v for o in outs for v in o[key]]
+    y = cat("y")
+    headline = {"accuracy_majority": accuracy(cat("majority"), y)}
+    for name in ("eeg", "multi"):
+        headline[f"accuracy_{name}"] = accuracy(cat(name), y)
+    for name in ("raw", "stable"):
+        decisions, status = cat(f"rules_{name}"), cat(f"status_{name}")
+        decided = [(d, t) for d, s, t in zip(decisions, status, y) if s == "SUPPORTED"]
+        headline[f"accuracy_rules_{name}"] = accuracy(decisions, y)
+        headline[f"coverage_rules_{name}"] = round(len(decided) / len(y), 4)
+        headline[f"accuracy_on_decided_rules_{name}"] = (
+            accuracy(*zip(*decided)) if decided else None)
+    subjects = {}
+    if TARGET == "valence":
+        for o in outs:
+            for name, per in o["subjects"].items():
+                subjects.setdefault(name, {}).update(per)
+        for name, per in subjects.items():
+            headline[f"subject_auc_{name}"] = round(float(np.mean([v["auc"] for v in per.values()])), 4)
+            headline[f"subject_ba_{name}"] = round(float(np.mean([v["ba"] for v in per.values()])), 4)
+    return headline, subjects
+
+
+# Rôle : entraîner et évaluer chaque pli indépendamment.
+def evaluate_splits(scaled: list[dict], splits: list, verbose: bool = True) -> list:
+    results = []
+    for k, (ids_train, ids_test) in enumerate(splits):
+        train, test = [scaled[i] for i in ids_train], [scaled[i] for i in ids_test]
+        if verbose and len(splits) > 1:
+            print(f"[PLI {k + 1}/{len(splits)}] test = "
+                  f"{sorted(set(r['participant'] for r in test))}", flush=True)
+        fit = fit_and_predict(train, test, [int(i) + 2 for i in ids_train], verbose)
+        results.append((fit, train, test, fold_outputs(fit, train, test)))
+    return results
+
+
+# Rôle : estimer le niveau de hasard de TOUTE la chaîne, choix d'alpha compris.
+# Méthode : labels permutés À L'INTÉRIEUR de chaque participant (ses
+# proportions de classes sont conservées), puis on refait tous les plis :
+# validation croisée, ridge, règles et raisonnement, mêmes découpages. Par
+# métrique : p = (1 + #{nul >= observé}) / (1 + B), B = réplicats définis.
+def permutation_test(scaled: list[dict], splits: list, observed: dict) -> dict:
+    rng = np.random.default_rng(SEED + 1)
+    groups = {}
+    for i, r in enumerate(scaled):
+        groups.setdefault(r["participant"], []).append(i)
+    keys = [k for k, v in observed.items()
+            if v is not None and not k.startswith("coverage") and k != "accuracy_majority"]
+    null = {k: [] for k in keys}
+    for b in range(PERMUTATIONS):
+        labels = [r["label"] for r in scaled]
+        for idx in groups.values():
+            for i, lab in zip(idx, rng.permutation([labels[i] for i in idx])):
+                labels[i] = str(lab)
+        rows = [dict(r, label=lab) for r, lab in zip(scaled, labels)]
+        headline, _ = summarize([o for *_, o in evaluate_splits(rows, splits, verbose=False)])
+        for k in keys:
+            if headline.get(k) is not None:
+                null[k].append(headline[k])
+        if (b + 1) % 10 == 0 or b + 1 == PERMUTATIONS:
+            print(f"[PERMUTATIONS] {b + 1}/{PERMUTATIONS}", flush=True)
+    return {"replicates": PERMUTATIONS,
+            "scheme": "labels permutés dans chaque participant, tous les plis refaits",
+            "metrics": {k: {"observed": observed[k],
+                            "null_mean": round(float(np.mean(v)), 4) if v else None,
+                            "null_q95": round(float(np.quantile(v, .95)), 4) if v else None,
+                            "p_value": round((1 + sum(x >= observed[k] for x in v))
+                                             / (1 + len(v)), 4),
+                            "defined_replicates": len(v)} for k, v in null.items()}}
+
+
+# Rôle : évaluer honnêtement les variantes EEG seul, multimodal et règles.
+# Méthode : (1) découpage par participant, unique ou en FOLDS plis où chaque
+# sujet est testé une fois, (2) dans chaque pli, entraînement de tout sur le
+# train (alpha par validation croisée interne), (3) évaluation sur le test du
+# pli, (4) test par permutation de la chaîne complète, tous plis compris.
+# Modèles et règles voient les caractéristiques normalisées (scaled) ; la
+# porte qualité NOESIS garde les valeurs brutes, car ses seuils sont absolus.
+# L'accuracy conditionnelle ne remplace JAMAIS l'accuracy totale.
+def supervised_experiment(rows: list[dict], scaled: list[dict]) -> tuple:
+    splits = participant_folds(rows) if FOLDS else [participant_split(rows)]
+    results = evaluate_splits(scaled, splits)
+    headline, subjects = summarize([o for *_, o in results])
+    trace, predictions, folds = [], [], []
+    for k, ((_, ids_test), (fit, train, test, out)) in enumerate(zip(splits, results)):
+        (eeg, eeg_labels), (multi, multi_labels) = fit["eeg"], fit["multi"]
+        for j, row in enumerate(test):
+            decision = reason_prediction(multi[j], multi_labels, rows[ids_test[j]])
+            pred = {"fold": k, "participant": row["participant"], "recording": row["recording"],
+                    "marker": row["marker"], "true_label": row["label"],
+                    "eeg_only_prediction": eeg_labels[int(np.argmax(eeg[j]))],
+                    "multimodal_raw_prediction": multi_labels[int(np.argmax(multi[j]))],
+                    "final_decision": decision["final_decision"], "reason": decision["why"],
+                    "score_uncalibrated": decision["score_uncalibrated"],
+                    "margin": decision["margin"]}
+            for name, ruled in fit["ruled"].items():
+                pred[f"rules_{name}_status"] = ruled[j]["status"]
+                pred[f"rules_{name}_decision"] = ruled[j]["decision"]
+                trace.append({"reasoning_type": f"LEARNED_RULES_{name.upper()}", "fold": k,
+                              "participant": row["participant"], "marker": row["marker"],
+                              "true_label": row["label"], **ruled[j]})
+            for name, score in out.get("scores", {}).items():
+                pred[f"score_high_{name}"] = round(float(score[j]), 5)
+            predictions.append(pred)
+            trace.append({"reasoning_type": "RIDGE_QUALITY_GATE", "fold": k,
+                          "participant": row["participant"], "marker": row["marker"], **decision})
+        seen_videos = set(str(r["video"]).lower() for r in train)
+        folds.append({
+            "fold": k,
+            "train_participant_ids": sorted(set(r["participant"] for r in train)),
+            "test_participant_ids": sorted(set(r["participant"] for r in test)),
+            "train_trials": len(train), "test_trials": len(test),
+            "test_class_counts": dict(Counter(r["label"] for r in test)),
+            # Fuite possible : part des essais test dont la vidéo a été vue au train.
+            "test_videos_seen_in_train_fraction": round(float(np.mean(
+                [str(r["video"]).lower() in seen_videos for r in test])), 4),
+            "rules": {name: {"rules": len(kb["rules"]), "exceptions": len(kb["priorities"]),
+                             "candidate_rules": kb["dataset"]["candidate_rules"],
+                             "stability_rejects": kb["dataset"]["stability_rejects"],
+                             "status_counts": dict(Counter(d["status"] for d in fit["ruled"][name]))}
+                      for name, kb in fit["kb"].items()},
+            **({"p_train": out["p_train"]} if TARGET == "valence" else {}),
+            "cross_validation": fit["cv"]})
+    accepted = [p for p in predictions if p["final_decision"] != "ABSTAIN"]
+    metrics = {
+        "status": "EVALUATED_ON_HELD_OUT_PARTICIPANTS",
+        "target": TARGET,
+        "data_source": SOURCE,
+        "feature_normalization": NORMALIZE,
+        "rule_features_excluded": sorted(RULE_EXCLUDE),
+        "split": (f"participant {FOLDS}-fold (seed {SEED})" if FOLDS else
+                  "fixed (HABS_TEST_PARTICIPANTS)" if TEST_PARTICIPANTS else f"random (seed {SEED})"),
+        "test_participant_ids": sorted(set(p["participant"] for p in predictions)),
+        "test_trials": len(predictions),
+        "test_class_counts": dict(Counter(p["true_label"] for p in predictions)),
+        "headline": headline,
+        "noesis_quality_gate": {
+            "coverage": round(len(accepted) / len(predictions), 4),
+            "accuracy_on_accepted": (accuracy([p["final_decision"] for p in accepted],
+                                              [p["true_label"] for p in accepted])
+                                     if accepted else None)},
+        "folds": folds,
+        "caveat": ("Hold-out par participant ; normalisation par sujet transductive sans "
+                   "label ; vidéos potentiellement vues au train et au test ; scores ridge "
+                   "non calibrés ; règles de qualité expérimentales ; labels dérivés."),
+    }
+    if TARGET == "valence":
+        metrics["operating_point"] = {"rule": "HIGH si centile intra-sujet > 1 - p_train du pli",
+                                      "p_train_by_fold": [f["p_train"] for f in folds]}
+        metrics["per_subject"] = subjects
+    if PERMUTATIONS:
+        metrics["permutation_test"] = permutation_test(scaled, splits, headline)
+    knowledge = {name: [fit["kb"][name] for fit, *_ in results] for name in ("raw", "stable")}
+    return predictions, metrics, trace, knowledge
+
+
+# Rôle : point d'entrée demandé exactement par le template HABS.
+# Méthode : (1) exploration des BDF sample resting-state / artefact, (2) si
+# présents, appariement strict et entraînement sur les labels emotion-video,
+# (3) évaluation sans fuite d'identité, (4) écriture de résultats dans out_dir.
+# Un seul code fonctionne localement et sur H100; le dossier de données
+# reste en lecture seule. Les fichiers générés sont des RÉSULTATS, non des
+# modules Python à ajouter au dépôt.
 def process(data_dir: Path, out_dir: Path) -> None:
-    """Read recordings from data_dir, write your results into out_dir.
+    data_dir = Path(data_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not data_dir.is_dir():
+        raise FileNotFoundError(f"Répertoire des données introuvable : {data_dir}")
+    print("[HABS] Pipeline single-file multimodal + raisonnement NOESIS")
+    print(f"[HABS] Racine={data_dir}, sortie={out_dir}")
+    demo = explore_unlabeled(data_dir)
+    print(f"[DEMO] {len(demo)} fenêtres descriptives")
 
-    data_dir is the dataset root, read-only and identical for every team:
-    data_dir/CURATED/P001/..., and on the platform also labels.csv,
-    participants.csv and scripts/. Anything you write into out_dir is kept.
+    # Hugging Face livre labels_train.csv ; DATASET.md annonce labels.csv dans
+    # /data sur le GPU. On accepte les deux pour ne pas sauter l'apprentissage
+    # en silence sur la plateforme.
+    label_path = next((data_dir / n for n in ("labels_train.csv", "labels.csv")
+                       if (data_dir / n).is_file()), None)
+    print(f"[LABELS] fichier : {label_path.name if label_path else 'AUCUN'}")
+    labels = index_labels(label_path) if label_path else {}
+    labeled = collect_labeled(data_dir, labels)
+    pd.DataFrame(labeled, columns=["participant", "recording", "marker", "video",
+                                        "label", *ALL_FEATURES]).to_csv(
+        out_dir / "labeled_features.tsv", sep="\t", index=False)
+    # Mêmes lignes, même ordre : les seuils des règles apprises s'y lisent.
+    scaled = normalize_by_participant(labeled) if NORMALIZE == "participant" else labeled
+    if NORMALIZE == "participant":
+        pd.DataFrame(scaled, columns=["participant", "recording", "marker", "video",
+                                      "label", *ALL_FEATURES]).to_csv(
+            out_dir / "labeled_features_zscore.tsv", sep="\t", index=False)
+    report = {"mode": "LOCAL_SAMPLE_OR_SUPERVISED", "demo_windows": len(demo),
+              "labels_file": label_path.name if label_path else None,
+              "labeled_windows": len(labeled), "sampling": {
+                  "max_participants": MAX_PARTICIPANTS,
+                  "max_trials_per_recording": MAX_TRIALS,
+                  "window_seconds": WINDOW_SECONDS},
+              "source_code": "process.py only"}
+    # Le sample déclenche déjà le raisonneur, même sans classification d'émotions.
+    trace = []
+    for row in demo:
+        quality = reason_signal_quality(row)
+        row["quality_assessment"] = quality["assessment"]
+        trace.append({"task": row["task"], "participant": row["participant"],
+                      "recording": row["recording"], "onset_s": row["onset_s"],
+                      "reasoning_type": "SIGNAL_QUALITY_ONLY", **quality})
+    report["sample_quality"] = dict(Counter(r["quality_assessment"] for r in demo))
+    # On écrit aussi le verdict logique directement dans le TSV du sample.
+    pd.DataFrame(demo, columns=["participant", "recording", "task", "instruction",
+                                     "onset_s", "quality_assessment", *ALL_FEATURES]).to_csv(
+        out_dir / "demo_features.tsv", sep="\t", index=False)
+    if len(set(r["participant"] for r in labeled)) >= 3 and len(set(
+            r["label"] for r in labeled)) >= 2:
+        try:
+            predictions, result, prediction_trace, knowledge = supervised_experiment(labeled, scaled)
+            trace.extend(prediction_trace)
+            report["evaluation"] = result
+            pd.DataFrame(predictions).to_csv(out_dir / "predictions.tsv",
+                                             sep="\t", index=False)
+            # Bases de connaissances apprises, au format du knowledge.json du lab :
+            # brute (port fidèle) et filtrée par stabilité inter-sujets (v27.1) ;
+            # une base par pli si HABS_FOLDS est actif.
+            for name, filename in (("raw", "learned_rules.json"),
+                                   ("stable", "learned_rules_subject_stable.json")):
+                for kb in knowledge[name]:
+                    kb["dataset"]["feature_table"] = (
+                        "labeled_features_zscore.tsv" if NORMALIZE == "participant"
+                        else "labeled_features.tsv")
+                payload = {"folds": knowledge[name]} if FOLDS else knowledge[name][0]
+                (out_dir / filename).write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
+                    encoding="utf-8")
+            print("[RESULTATS]", json.dumps(result["headline"], ensure_ascii=False))
+            for k, v in result.get("permutation_test", {}).get("metrics", {}).items():
+                print(f"[PERMUTATION] {k}: observé {v['observed']} | nul moyen "
+                      f"{v['null_mean']} | q95 {v['null_q95']} | p = {v['p_value']}")
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            report["evaluation"] = {"status": "INSUFFICIENT_TRAINING_DATA",
+                                     "reason": str(exc)}
+    else:
+        report["evaluation"] = {
+            "status": "NO_SUPERVISED_EMOTION_EVALUATION",
+            "reason": ("Aucun modèle d'émotion n'est entraîné sur sample/ "
+                       "s'il manque labels(_train).csv et/ou emotion-video BDF. "
+                       "C'est normal : seuls resting-state / artefact permettent "
+                       "ici une exploration descriptive.")}
+        print("[INFO] Pas assez de données étiquetées : aucune accuracy inventée.")
+    with (out_dir / "reasoning.jsonl").open("w", encoding="utf-8") as f:
+        for entry in trace:
+            f.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
+    (out_dir / "metrics.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False),
+        encoding="utf-8")
+    print("[HABS] Terminé. Consulter demo_features.tsv et metrics.json, puis "
+          "predictions.tsv / learned_rules.json / reasoning.jsonl si labels présents.")
 
-    The same code runs against sample/, which has the same layout.
-    """
-    # Named rather than globbed over everything. The dataset is 385 GB: the
-    # emotion-video recordings are 150-280 MB each, resting-state about 20.
-    recordings = sorted(data_dir.glob("CURATED/P*/P*_task-resting-state_*.bdf"))
-    print(f"{len(recordings)} resting-state recording(s) found; "
-          f"using up to {RECORDINGS}")
 
-    per_channel, summary = [], []
-    for bdf in recordings[:RECORDINGS]:
-        table = alpha_power(bdf)
-        table.insert(0, "recording", bdf.stem)
-        per_channel.append(table)
+# Rôle : vérifier sans EEG externe les invariants déterministes essentiels.
+# Méthode : une sinusoïde 10 Hz synthétique doit être dominée par l'alpha;
+# une attaque NOESIS doit bloquer un candidat, tandis qu'une méta-attaque
+# doit neutraliser l'arête attaquée. Un contrôle de découpage vérifie que les
+# participants du train et du test restent disjoints.
+def self_test() -> None:
+    fs = 250.0
+    times = np.arange(int(fs * 6)) / fs
+    rng = np.random.default_rng(SEED)
+    names = ["F3", "F4", "C3", "C4", "P3", "P4", "T7", "T8"]
+    eeg = np.asarray([25*np.sin(2*np.pi*10*times + .1*i) +
+                      rng.normal(0, .8, len(times)) for i in range(len(names))])
+    features = eeg_features(eeg, names, fs)
+    assert features["eeg_alpha_relative"] > features["eeg_beta_relative"]
+    assert features["eeg_bad_channel_fraction"] == 0
+    a = noesis_fixed_point({"decision"},
+                           [("attack", "issue", "decision")], {"issue": True})
+    assert a["fixed_point_reached"] and a["states"]["decision"] == "OUT"
+    b = noesis_fixed_point({"decision"},
+                           [("attack", "issue", "decision"),
+                            ("meta", "exception", "attack")],
+                           {"issue": True, "exception": True})
+    assert b["fixed_point_reached"] and b["states"]["attack"] == "OUT"
+    assert b["states"]["decision"] == "IN"
+    fake = [{"participant": f"P{i//3:03d}"} for i in range(15)]
+    tr, te = participant_split(fake)
+    assert set(fake[i]["participant"] for i in tr).isdisjoint(
+        fake[i]["participant"] for i in te)
+    quality = reason_signal_quality(features)
+    assert quality["logical_status"] == "IN", quality
+    ok = reason_prediction(np.asarray([.75, .25]), ["joy", "sadness"], features)
+    assert ok["final_decision"] == "joy", ok
+    poor = dict(features, eeg_bad_channel_fraction=.9)
+    bad = reason_prediction(np.asarray([.75, .25]), ["joy", "sadness"], poor)
+    assert bad["final_decision"] == "ABSTAIN", bad
+    # GSR brut en µV étiqueté "uS" (cas du sample/) : conductance plausible.
+    gsr = physiological_features({"gsr": (np.full(500, -1.88e6), 1000.0, "uS")})
+    assert 0 < gsr["gsr_median_us"] < 100, gsr
+    # Tests repris de hackathon_agent_lab/tests/test_rule_learning.py, les
+    # booléens codés 0/1 : l'exception spécifique (pas de pré-accord MAIS
+    # urgence client) doit primer sur la règle générale (pas de pré-accord).
+    toy = [{"pre": 0, "urg": 0, "y": "no"}] * 3 + [{"pre": 0, "urg": 1, "y": "yes"}] * 2 \
+        + [{"pre": 1, "urg": 0, "y": "yes"}] * 2
+    kb = learn_rules(toy, ["pre", "urg"], "y", list(range(2, 9)),
+                     min_support=2, min_precision=.6)
+    specific = [r for r in kb["rules"] if r["conclusion"] == "yes" and
+                {(c["field"], c["op"]) for c in r["conditions"]} == {("pre", "lte"), ("urg", "gt")}]
+    general = [r for r in kb["rules"] if r["conclusion"] == "no" and
+               [(c["field"], c["op"]) for c in r["conditions"]] == [("pre", "lte")]]
+    assert specific and general, kb["rules"]
+    assert any(p["stronger"] == specific[0]["id"] and p["weaker"] == general[0]["id"]
+               for p in kb["priorities"]), kb["priorities"]
+    case = reason_with_rules(kb, {"pre": 0, "urg": 1})
+    assert case["status"] == "SUPPORTED" and case["decision"] == "yes", case
+    assert reason_with_rules(kb, {"pre": 0, "urg": 0})["decision"] == "no"
+    # Classes indiscernibles : aucune conclusion acceptée -> UNDECIDED.
+    tie = [{"x": 1, "y": "accept"}] * 2 + [{"x": 1, "y": "reject"}] * 2 + [{"x": 2, "y": "reject"}]
+    kb_tie = learn_rules(tie, ["x"], "y", list(range(2, 7)), min_support=2, min_precision=.5)
+    assert reason_with_rules(kb_tie, {"x": 1})["status"] == "UNDECIDED"
+    # Normalisation : deux sujets décalés (+10 bpm) deviennent indiscernables.
+    hr = [{"participant": p, "ecg_bpm": b + off} for p, off in (("A", 0), ("B", 10))
+          for b in (60.0, 70.0, 80.0)]
+    z = normalize_by_participant(hr)
+    assert [round(r["ecg_bpm"], 6) for r in z[:3]] == [round(r["ecg_bpm"], 6) for r in z[3:]]
+    assert abs(sum(r["ecg_bpm"] for r in z[:3])) < 1e-9 and np.isnan(z[0]["gsr_std_us"])
+    # Stabilité inter-sujets (v27.1) : "x > 0 -> yes" ne vaut que pour le sujet
+    # A ; la règle brute l'accepte, le filtre stable la rejette.
+    two = ([{"participant": "A", "x": 1, "y": "yes"}] * 3 + [{"participant": "A", "x": 0, "y": "no"}] * 3
+           + [{"participant": "B", "x": 0, "y": "yes"}] * 3 + [{"participant": "B", "x": 0, "y": "no"}] * 3)
+    raw = learn_rules(two, ["x"], "y", list(range(2, 14)), min_support=3, min_precision=.6)
+    stable = learn_rules(two, ["x"], "y", list(range(2, 14)), min_support=3, min_precision=.6,
+                         subjects=[r["participant"] for r in two])
+    assert any(r["conclusion"] == "yes" for r in raw["rules"]) and not stable["rules"], stable
+    assert stable["dataset"]["stability_rejects"] >= 1
+    # AUC de rangs, ex aequo pour moitié, et lecture empirique des règles.
+    assert auc_score([1, 1, 0, 0], [.9, .8, .3, .1]) == 1.0
+    assert auc_score([1, 0], [.5, .5]) == .5 and auc_score([1, 1], [.1, .2]) == .5
+    fired = {"applicable_rules": [{"conclusion": "high", "state": "IN", "quality": {"weight": 1.0}},
+                                  {"conclusion": "low", "state": "UNDEC", "quality": {"weight": 3.0}}]}
+    assert rule_score(fired, .5) > .7 and abs(rule_score({"applicable_rules": []}, .3) - .3) < 1e-9
+    # Normalisation robuste : un essai aberrant ne déplace ni médiane ni MAD.
+    out = normalize_by_participant([{"participant": "A", "ecg_bpm": v}
+                                    for v in (60.0, 62.0, 64.0, 66.0, 400.0)])
+    assert abs(out[2]["ecg_bpm"]) < 1e-9 and abs(out[0]["ecg_bpm"] + 4 / (1.4826 * 2)) < 1e-9
+    # Plis par participant : disjoints, chaque sujet testé exactement une fois.
+    splits = participant_folds(fake, 4)
+    tested = [fake[i]["participant"] for _, te in splits for i in te]
+    assert sorted(tested) == sorted(r["participant"] for r in fake)
+    assert all(set(fake[i]["participant"] for i in tr).isdisjoint(fake[i]["participant"] for i in te)
+               for tr, te in splits)
+    print("SELF-TEST OK : EEG spectral, NOESIS point fixe/méta-attaque, "
+          "hold-out participant, refus qualité, unité GSR, règles + exceptions, "
+          "normalisation robuste, stabilité inter-sujets, AUC et lecture v27, plis.")
 
-        strongest = table.loc[table.alpha_uV2.idxmax()]
-        summary.append({
-            "recording": bdf.stem,
-            "participant": bdf.parent.name,
-            "seconds": round(float(table.seconds.iloc[0]), 1),
-            "electrodes": len(table),
-            "alpha_uV2_mean": float(table.alpha_uV2.mean()),
-            "strongest_channel": strongest.channel,
-            "strongest_uV2": float(strongest.alpha_uV2),
-        })
-        print(f"  {bdf.stem}: {summary[-1]['alpha_uV2_mean']:.1f} uV^2 mean, "
-              f"strongest {strongest.channel} at {strongest.alpha_uV2:.1f}")
 
-    pd.DataFrame(summary).to_csv(out_dir / "alpha.tsv", sep="\t", index=False)
-    pd.concat(per_channel).to_csv(out_dir / "alpha_by_channel.tsv", sep="\t", index=False)
-    print(f"\nwrote alpha.tsv ({len(summary)} recordings) and alpha_by_channel.tsv")
+# Rôle : autoriser le test Python direct sans contourner l'interface HABS.
+# Méthode : --self-test n'ouvre aucun BDF; sinon on appelle la même fonction
+# process(data_dir, out_dir) que habs run. Aucun fichier supplémentaire.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="HABS Neuro-AI mono-fichier")
+    parser.add_argument("--self-test", action="store_true",
+                        help="Tests numériques sans données HABS")
+    parser.add_argument("--data", type=Path, default=Path("sample"))
+    parser.add_argument("--out", type=Path, default=Path("out"))
+    arguments = parser.parse_args()
+    if arguments.self_test:
+        self_test()
+    else:
+        process(arguments.data, arguments.out)
