@@ -66,14 +66,28 @@ from scipy.stats import rankdata
 
 
 # Valeurs par défaut = l'expérience lancée sur le GPU, car `habs submit` ne
-# transmet aucune variable d'environnement : valence, données PREPROCESSED
-# (ICA, 0,5-48 Hz, référence moyenne), 23 premiers participants de la
-# cohorte 1, 4 plis par participant, 200 permutations. Chaque essai prélève
-# une fenêtre de 6 s, pas un BDF entier. Toute variable HABS_* les remplace
-# en local, ex. HABS_SOURCE=CURATED pour les données non nettoyées.
+# transmet aucune variable d'environnement. Étape H4 (confirmation
+# pré-enregistrée) : données PREPROCESSED (ICA, 0,5-48 Hz, référence moyenne),
+# tous les participants notés SAUF les 23 de développement, valence puis
+# arousal dans le même job, 4 plis par participant, 200 permutations,
+# extraction et permutations en parallèle. Chaque essai prélève une fenêtre de
+# 6 s, pas un BDF entier. Toute variable HABS_* les remplace en local, ex.
+# HABS_SUBSET=dev pour le jeu de développement, HABS_SOURCE=CURATED pour les
+# données non nettoyées.
 SEED = 2026
 WINDOW_SECONDS = 6.0
-MAX_PARTICIPANTS = max(1, int(os.getenv("HABS_MAX_PARTICIPANTS", "23")))
+# Étape H4 (confirmation pré-enregistrée) : les 23 participants de la cohorte 1
+# explorés pendant le développement sont EXCLUS par défaut ; le job lit tous
+# les autres participants notés. HABS_SUBSET=dev retrouve exactement le jeu de
+# développement, HABS_SUBSET=all prend tout le monde.
+DEV_PARTICIPANTS = ("P001", "P002", "P004", "P005", "P006", "P007", "P008", "P009", "P011",
+                    "P013", "P014", "P016", "P017", "P018", "P020", "P024", "P026", "P027",
+                    "P028", "P036", "P038", "P040", "P043")
+SUBSET = os.getenv("HABS_SUBSET", "confirmation").strip().lower()
+if SUBSET not in ("confirmation", "dev", "all"):
+    raise ValueError(f"HABS_SUBSET inconnu : {SUBSET!r} (confirmation, dev ou all)")
+# 0 = aucune limite sur le nombre de participants lus.
+MAX_PARTICIPANTS = max(0, int(os.getenv("HABS_MAX_PARTICIPANTS", "0")))
 MAX_TRIALS = max(1, int(os.getenv("HABS_MAX_TRIALS", "100")))
 # Dossier lu sous data_dir : CURATED (brut) ou PREPROCESSED (nettoyé).
 SOURCE = os.getenv("HABS_SOURCE", "PREPROCESSED").strip().upper()
@@ -81,10 +95,17 @@ if SOURCE not in ("CURATED", "PREPROCESSED"):
     raise ValueError(f"HABS_SOURCE inconnu : {SOURCE!r} (CURATED ou PREPROCESSED)")
 # Cible apprise : "emotion" (12 classes, final_emotion_label), "valence" ou
 # "arousal" (haute / basse d'après rating_valence / rating_arousal, note 5 exclue).
-TARGET = os.getenv("HABS_TARGET", "valence").strip().lower()
+# Plusieurs cibles dans un même job (H4) : extraction unique, puis une analyse
+# complète par cible (HABS_TARGETS, défaut valence puis arousal). HABS_TARGET
+# seul garde l'ancien comportement à une cible. TARGET / BINARY désignent la
+# cible EN COURS : process() les met à jour avant chaque analyse.
+TARGETS = [s.strip().lower() for s in os.getenv(
+    "HABS_TARGETS", os.getenv("HABS_TARGET", "valence,arousal")).split(",") if s.strip()]
+if not TARGETS or any(x not in ("emotion", "valence", "arousal") for x in TARGETS) or (
+        "emotion" in TARGETS and len(TARGETS) > 1):
+    raise ValueError(f"HABS_TARGETS invalide : {TARGETS!r} (valence, arousal ; ou emotion seule)")
+TARGET = TARGETS[0]
 BINARY = TARGET in ("valence", "arousal")
-if TARGET not in ("emotion", "valence", "arousal"):
-    raise ValueError(f"HABS_TARGET inconnu : {TARGET!r} (emotion, valence ou arousal)")
 VALENCE_MIDPOINT = 5.0
 # Théorie EXPERTE de l'arousal, fixée AVANT toute évaluation et jamais ajustée
 # (zero-shot : aucun entraînement). Seuils en écarts robustes intra-sujet.
@@ -183,8 +204,14 @@ PERMUTATIONS = max(0, int(os.getenv("HABS_PERMUTATIONS", "200")))
 # sont écrits qu'à la fin ; au-delà de 45 min, on arrête les permutations.
 START = time.monotonic()
 TIME_BUDGET_S = float(os.getenv("HABS_TIME_BUDGET_S", "2700"))
-# Processus parallèles pour les permutations (0 = automatique : cœurs alloués
-# moins un, au plus 8, et au plus un par 500 Mo de mémoire disponible).
+# Instant (time.monotonic) où les permutations de la cible EN COURS s'arrêtent ;
+# process() le fixe pour partager le budget entre les cibles (None = START +
+# TIME_BUDGET_S). L'arrêt dépend du temps seul, jamais des résultats.
+PERM_DEADLINE = None
+# Temps réservé, sur la part d'une cible, à l'expérience de pannes (arousal).
+FAILURE_RESERVE_S = float(os.getenv("HABS_FAILURE_RESERVE_S", "300"))
+# Processus parallèles pour l'extraction et les permutations (0 = automatique :
+# cœurs alloués moins un, au plus 32, et au plus un par 500 Mo disponibles).
 WORKERS = max(0, int(os.getenv("HABS_WORKERS", "0")))
 # Validation croisée par participant en K plis (chaque sujet testé une fois) ;
 # 0 ou 1 = un seul découpage (HABS_TEST_PARTICIPANTS ou 25 % aléatoires).
@@ -749,16 +776,65 @@ def index_labels(path: Path) -> dict:
 # conversion session -> segment, lecture de 6 s par essai, extraction EEG et
 # physiologie sans regarder l'étiquette. Maximum : 12 sujets x 18 essais par
 # défaut; ces limites se changent via les variables HABS_MAX_*.
-def collect_labeled(data_dir: Path, labels: dict, timing: dict | None = None) -> list[dict]:
-    import pyedflib
+def participant_allowed(participant: str) -> bool:
+    if SUBSET == "dev":
+        return participant in DEV_PARTICIPANTS
+    if SUBSET == "confirmation":
+        return participant not in DEV_PARTICIPANTS
+    return True
 
+
+# Rôle : appliquer une fonction à une liste dans des processus parallèles (fork),
+# résultats dans l'ORDRE de la liste : les tables obtenues sont identiques à
+# celles d'une boucle séquentielle. Repli séquentiel si le fork est impossible.
+def parallel_map(func, items: list, workers: int | None = None) -> list:
+    workers = min(workers or permutation_workers(), len(items))
+    if workers > 1:
+        try:
+            with multiprocessing.get_context("fork").Pool(workers) as pool:
+                return pool.map(func, items, chunksize=1)
+        except (OSError, ValueError) as err:
+            print(f"[PARALLELE] indisponible ({err}) : séquentiel", flush=True)
+    return [func(x) for x in items]
+
+
+# Une session emotion-video : caractéristiques de ses essais notés appariés.
+def _featurize_recording(job: tuple) -> tuple[list[dict], float]:
+    import pyedflib
+    bdf, participant, matches = job
+    rows, started = [], time.monotonic()
+    try:
+        with pyedflib.EdfReader(str(bdf)) as reader:
+            layout = sensor_layout(bdf, reader)
+            duration = float(reader.getFileDuration())
+            for event, onset, info in matches:
+                w = choose_window(onset, float(event.get("duration_s") or 0), duration)
+                if w is None:
+                    continue
+                try:
+                    feat = featurize_window(reader, layout, *w)
+                    feat.update(late_physio(reader, layout, onset,
+                                            float(event.get("duration_s") or 0), duration))
+                    rows.append({"participant": participant, "recording": bdf.stem,
+                                 "marker": int(event["marker_id"]),
+                                 "video": event.get("media_file"), **info, **feat})
+                except (ValueError, OSError) as exc:
+                    print(f"  [SKIP essai] {bdf.name}: {exc}")
+    except (OSError, ValueError, FileNotFoundError) as exc:
+        print(f"  [SKIP session] {bdf.name}: {exc}")
+    return rows, time.monotonic() - started
+
+
+def collect_labeled(data_dir: Path, labels: dict, timing: dict | None = None) -> list[dict]:
     if not labels:
         return []
-    rows, used_participants = [], set()
+    jobs, used = [], []
     recordings = sorted(data_dir.glob(f"{SOURCE}/P*/P*_task-emotion-video_*.bdf"))
     for bdf in recordings:
         participant = bdf.parent.name
-        if participant not in used_participants and len(used_participants) >= MAX_PARTICIPANTS:
+        if not participant_allowed(participant):
+            continue
+        if MAX_PARTICIPANTS and participant not in used and len(used) >= MAX_PARTICIPANTS:
             break
         day = normal_day(bdf.name.split("_day-")[-1].split("_")[0])
         events = session_events(bdf, "emotion-video")
@@ -775,33 +851,19 @@ def collect_labeled(data_dir: Path, labels: dict, timing: dict | None = None) ->
         if not matches:
             continue
         print(f"[TRAIN] {bdf.name} : {len(matches)} essais notés appariés")
-        started, before = time.monotonic(), len(rows)
-        try:
-            with pyedflib.EdfReader(str(bdf)) as reader:
-                layout = sensor_layout(bdf, reader)
-                duration = float(reader.getFileDuration())
-                for event, onset, info in matches[:MAX_TRIALS]:
-                    w = choose_window(onset, float(event.get("duration_s") or 0),
-                                      duration)
-                    if w is None:
-                        continue
-                    try:
-                        feat = featurize_window(reader, layout, *w)
-                        feat.update(late_physio(reader, layout, onset,
-                                                float(event.get("duration_s") or 0), duration))
-                        rows.append({"participant": participant,
-                                     "recording": bdf.stem,
-                                     "marker": int(event["marker_id"]),
-                                     "video": event.get("media_file"), **info, **feat})
-                        used_participants.add(participant)
-                    except (ValueError, OSError) as exc:
-                        print(f"  [SKIP essai] {exc}")
-        except (OSError, ValueError, FileNotFoundError) as exc:
-            print(f"  [SKIP session] {exc}")
+        if participant not in used:
+            used.append(participant)
+        jobs.append((bdf, participant, matches[:MAX_TRIALS]))
+    # Lecture des BDF en parallèle, une session par tâche, ordre conservé.
+    print(f"[EXTRACTION] {len(jobs)} sessions, {len(used)} participants "
+          f"({SUBSET}), {min(permutation_workers(), max(1, len(jobs)))} processus", flush=True)
+    rows = []
+    for (bdf, participant, _), (part, seconds) in zip(jobs, parallel_map(_featurize_recording, jobs)):
+        rows += part
         if timing is not None:      # chronométrage (dimensionnement des jobs GPU)
             entry = timing.setdefault(participant, {"seconds": 0.0, "trials": 0, "recordings": 0})
-            entry["seconds"] += time.monotonic() - started
-            entry["trials"] += len(rows) - before
+            entry["seconds"] += seconds
+            entry["trials"] += len(part)
             entry["recordings"] += 1
     return rows
 
@@ -1516,36 +1578,40 @@ def artefact_category(text: str) -> str | None:
 # Méthode : mêmes fenêtres (6 s, 1 s après le début de la consigne) et mêmes
 # caractéristiques que les essais émotionnels ; étiquette = classe d'artefact
 # de la consigne. Aucun label émotionnel n'est lu ici.
-def collect_artefacts(data_dir: Path, participants: set[str]) -> list[dict]:
+def _featurize_artefact_session(job: tuple) -> list[dict]:
     import pyedflib
-
+    bdf, task = job
     rows = []
+    try:
+        with pyedflib.EdfReader(str(bdf)) as reader:
+            layout = sensor_layout(bdf, reader)
+            duration = float(reader.getFileDuration())
+            for event, onset in session_events(bdf, task):
+                label = artefact_category(event.get("instruction_text"))
+                w = choose_window(onset, float(event.get("duration_s") or 0), duration)
+                if label is None or w is None:
+                    continue
+                try:
+                    rows.append({"participant": bdf.parent.name, "recording": bdf.stem,
+                                 "instruction": event.get("instruction_text", ""),
+                                 "label": label, "onset_s": round(w[0], 3),
+                                 **featurize_window(reader, layout, *w)})
+                except (ValueError, OSError):
+                    continue
+    except (OSError, ValueError) as exc:
+        print(f"  [SKIP artefact] {bdf.name}: {exc}")
+    return rows
+
+
+def collect_artefacts(data_dir: Path, participants: set[str]) -> list[dict]:
     # La tâche artefact ne contient qu'environ une fenêtre de repos par session ;
     # les consignes « repos calme… » de la tâche resting-state complètent cette
-    # classe (yeux ouverts, fermés, sans clignements).
+    # classe (yeux ouverts, fermés, sans clignements). Sessions lues en
+    # parallèle, ordre conservé.
     paths = [(bdf, task) for task in ("artefact", "resting-state")
-             for bdf in sorted(data_dir.glob(f"{SOURCE}/P*/P*_task-{task}_*.bdf"))]
-    for bdf, task in paths:
-        if bdf.parent.name not in participants:
-            continue
-        try:
-            with pyedflib.EdfReader(str(bdf)) as reader:
-                layout = sensor_layout(bdf, reader)
-                duration = float(reader.getFileDuration())
-                for event, onset in session_events(bdf, task):
-                    label = artefact_category(event.get("instruction_text"))
-                    w = choose_window(onset, float(event.get("duration_s") or 0), duration)
-                    if label is None or w is None:
-                        continue
-                    try:
-                        rows.append({"participant": bdf.parent.name, "recording": bdf.stem,
-                                     "instruction": event.get("instruction_text", ""),
-                                     "label": label, "onset_s": round(w[0], 3),
-                                     **featurize_window(reader, layout, *w)})
-                    except (ValueError, OSError):
-                        continue
-        except (OSError, ValueError) as exc:
-            print(f"  [SKIP artefact] {bdf.name}: {exc}")
+             for bdf in sorted(data_dir.glob(f"{SOURCE}/P*/P*_task-{task}_*.bdf"))
+             if bdf.parent.name in participants]
+    rows = [r for part in parallel_map(_featurize_artefact_session, paths) for r in part]
     print(f"[ARTEFACTS] {len(rows)} fenêtres, classes {dict(Counter(r['label'] for r in rows))}")
     return rows
 
@@ -1845,12 +1911,29 @@ def cross_validate(train: list[dict], verbose: bool = True, cache: dict | None =
 # de la tâche artefact sont exprimées par rapport aux essais émotionnels du
 # même participant, pour que les règles épistémiques apprises sur elles
 # s'appliquent telles quelles aux essais émotionnels.
+def group_indices(rows: list[dict]) -> dict[str, list[int]]:
+    """Indices des lignes de chaque participant, dans l'ordre des lignes."""
+    groups = {}
+    for i, r in enumerate(rows):
+        groups.setdefault(r["participant"], []).append(i)
+    return groups
+
+
+def subject_prior_high(rows: list[dict]) -> float:
+    """Moyenne, sur les participants, de leur proportion de HIGH (p_train)."""
+    groups = group_indices(rows)
+    return float(np.mean([np.mean([rows[i]["label"] == "high" for i in groups[p]])
+                          for p in sorted(groups)]))
+
+
 def normalize_by_participant(rows: list[dict], reference: list[dict] | None = None) -> list[dict]:
     out = [dict(r) for r in rows]
-    reference = rows if reference is None else reference
-    for person in sorted(set(r["participant"] for r in rows)):
-        idx = [i for i, r in enumerate(rows) if r["participant"] == person]
-        ref = [r for r in reference if r["participant"] == person] or [rows[i] for i in idx]
+    groups = group_indices(rows)
+    ref_rows = rows if reference is None else reference
+    ref_groups = group_indices(ref_rows)
+    for person in sorted(groups):
+        idx = groups[person]
+        ref = [ref_rows[i] for i in ref_groups.get(person, [])] or [rows[i] for i in idx]
         x = np.asarray([[rows[i].get(c, np.nan) for c in NORM_FEATURES] for i in idx], float)
         x[~np.isfinite(x)] = np.nan
         xr = np.asarray([[r.get(c, np.nan) for c in NORM_FEATURES] for r in ref], float)
@@ -2128,9 +2211,7 @@ def fold_outputs(fit: dict, train: list[dict], test: list[dict],
     # Part des essais émotionnels jugés contaminés par les règles épistémiques.
     out["beliefs"] = fit["beliefs"]
     if BINARY:
-        people = sorted(set(r["participant"] for r in train))
-        p_train = float(np.mean([np.mean([r["label"] == "high" for r in train
-                                          if r["participant"] == p]) for p in people]))
+        p_train = subject_prior_high(train)
         prior = float(np.mean([r["label"] == "high" for r in train]))
         scores = {name: s[:, labels.index("high")] for name, (s, labels) in fit["models"].items()}
         # U2 et BT fournissent leur propre score HIGH ; les autres variantes
@@ -2276,7 +2357,7 @@ def permutation_workers() -> int:
     except (OSError, ValueError, StopIteration):
         pass
     by_memory = int(avail // 500) if avail is not None else 2
-    return max(1, min(cpus - 1, 8, by_memory))
+    return max(1, min(cpus - 1, 32, by_memory))
 
 
 def machine_profile() -> dict:
@@ -2330,6 +2411,9 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict,
                 labels[i] = str(lab)
         draws.append(labels)
     _PERM_STATE.update(scaled=scaled, splits=splits, raw=raw, cache=cache)
+    deadline = PERM_DEADLINE if PERM_DEADLINE is not None else START + TIME_BUDGET_S
+    if TARGET == "arousal" and os.getenv("HABS_FAILURES", "1") == "1":
+        deadline -= FAILURE_RESERVE_S       # l'expérience de pannes passe après
     workers = min(permutation_workers(), max(1, PERMUTATIONS))
     pool = None
     if workers > 1:
@@ -2345,9 +2429,8 @@ def permutation_test(scaled: list[dict], splits: list, observed: dict,
         for b in range(PERMUTATIONS):
             # Arrêt sur le TEMPS écoulé, jamais sur les résultats : les réplicats
             # restent indépendants et le p calculé sur ceux réalisés reste valide.
-            if time.monotonic() - START > TIME_BUDGET_S:
-                print(f"[PERMUTATIONS] budget de {TIME_BUDGET_S:.0f} s atteint après {b} réplicats",
-                      flush=True)
+            if time.monotonic() > deadline:
+                print(f"[PERMUTATIONS] budget de temps atteint après {b} réplicats", flush=True)
                 break
             headline = next(results)
             for k in keys:
@@ -2472,21 +2555,103 @@ def supervised_experiment(rows: list[dict], scaled: list[dict],
         metrics["operating_point"] = {"rule": "HIGH si centile intra-sujet > 1 - p_train du pli",
                                       "p_train_by_fold": [f["p_train"] for f in folds]}
         metrics["per_subject"] = subjects
+        metrics["secondary"] = secondary_metrics(results, subjects, rows)
     metrics["timing"] = {"evaluation_s": round(time.monotonic() - started, 1)}
+    # Permutations d'abord (critères principaux), pannes ensuite (secondaire) :
+    # chacune a ses propres graines, l'ordre ne change aucun résultat.
+    if PERMUTATIONS:
+        clock = time.monotonic()
+        metrics["permutation_test"] = permutation_test(scaled, splits, headline, rows, cache=cache)
+        metrics["timing"]["permutations_s"] = round(time.monotonic() - clock, 1)
+    verdict = preregistered_verdict(metrics)
+    if verdict:
+        metrics["preregistered"] = verdict
+        print(f"[CRITERE {verdict['criterion']}] {verdict['statement']} : AUC {verdict['observed_auc']} "
+              f"p = {verdict['p_value']} ({verdict['replicates']} réplicats) -> "
+              f"{'ATTEINT' if verdict['met'] else 'NON ATTEINT'}", flush=True)
     if TARGET == "arousal" and os.getenv("HABS_FAILURES", "1") == "1":
-        # Critère principal de la famille « temps réel » (fixé le 2026-11-04).
+        # Famille « temps réel » (critère C fixé le 2026-11-04, falsifié en dev).
         clock = time.monotonic()
         metrics["sensor_failure"] = failure_experiment(
             rows, splits, artefacts_raw=artefacts_raw,
             epistemic_kbs=[cache[k][0] for k in range(len(splits))] if EPISTEMIC else None)
         metrics["timing"]["failure_experiment_s"] = round(time.monotonic() - clock, 1)
-    if PERMUTATIONS:
-        clock = time.monotonic()
-        metrics["permutation_test"] = permutation_test(scaled, splits, headline, rows, cache=cache)
-        metrics["timing"]["permutations_s"] = round(time.monotonic() - clock, 1)
     knowledge = {name: [fit["kb"][name] for fit, *_ in results] for name in ("raw", "stable")}
     knowledge["epistemic"] = [fit["epistemic"][0] for fit, *_ in results]
     return predictions, metrics, trace, knowledge
+
+
+# Étape H4 : critères principaux PRÉ-ENREGISTRÉS (tasks/todo.md, 2026-11-05),
+# évalués automatiquement : arousal (A) = théorie experte en lecture continue,
+# valence (B) = ridge multimodal appris ; AUC sujet moyenne > 0,5 et p < 0,05.
+PREREGISTERED = {"arousal": ("A", "rules_expert_soft"), "valence": ("B", "multi")}
+SECONDARY_MODELS = ("multi", "eeg", "rules_stable", "rules_expert", "rules_expert_soft")
+
+
+def preregistered_verdict(metrics: dict) -> dict | None:
+    if TARGET not in PREREGISTERED:
+        return None
+    crit, name = PREREGISTERED[TARGET]
+    key = f"subject_auc_{name}"
+    observed = metrics["headline"].get(key)
+    perm = metrics.get("permutation_test", {})
+    p = perm.get("metrics", {}).get(key, {}).get("p_value")
+    return {"criterion": crit, "target": TARGET, "model": name,
+            "statement": f"AUC sujet moyenne de {name} > 0,5 avec p < 0,05",
+            "observed_auc": observed, "p_value": p, "replicates": perm.get("replicates"),
+            "met": bool(observed is not None and p is not None and observed > .5 and p < .05),
+            "frozen_pipeline": "v3 (c11447b)", "subset": SUBSET}
+
+
+def bootstrap_ci(values, n: int = 2000) -> list[float] | None:
+    v = np.asarray(values, float)
+    v = v[np.isfinite(v)]
+    if len(v) < 2:
+        return None
+    idx = np.random.default_rng(SEED + 11).integers(0, len(v), (n, len(v)))
+    return [round(float(q), 4) for q in np.quantile(v[idx].mean(axis=1), [.025, .975])]
+
+
+# Métriques SECONDAIRES (descriptives, sans test de permutation) : IC 95 %
+# bootstrap des AUC sujet, différence théorie experte - ridge (arousal),
+# moyennes par cohorte et par échelle de notes, corrélation de Spearman
+# intra-sujet entre le score et la note brute (équivalent continu de l'AUC).
+def secondary_metrics(results: list, subjects: dict, rows: list[dict]) -> dict:
+    names = [n for n in SECONDARY_MODELS if n in subjects]
+    out = {"subject_auc_ci95": {n: bootstrap_ci([v["auc"] for v in subjects[n].values()]) for n in names}}
+    if "rules_expert_soft" in subjects and "multi" in subjects:
+        common = sorted(set(subjects["rules_expert_soft"]) & set(subjects["multi"]))
+        d = [subjects["rules_expert_soft"][p]["auc"] - subjects["multi"][p]["auc"] for p in common]
+        out["expert_soft_minus_ridge_multi"] = {"mean": round(float(np.mean(d)), 4),
+                                                "ci95": bootstrap_ci(d), "subjects": len(d)}
+    info = {}
+    for r in rows:
+        info.setdefault(r["participant"], (r.get("cohort"), r.get("rating_scale")))
+    for key, pos in (("cohort", 0), ("rating_scale", 1)):
+        groups = {}
+        for person, values in info.items():
+            if values[pos] is not None and values[pos] == values[pos]:
+                groups.setdefault(str(values[pos]), []).append(person)
+        if groups:
+            out[f"by_{key}"] = {g: {"subjects": len(ps), **{
+                n: round(float(np.mean([subjects[n][p]["auc"] for p in ps if p in subjects[n]])), 4)
+                for n in names if any(p in subjects[n] for p in ps)}} for g, ps in sorted(groups.items())}
+    rating = f"rating_{TARGET}"
+    rho = {n: [] for n in names}
+    for _, _, test, o in results:
+        people = np.asarray([r["participant"] for r in test])
+        y = np.asarray([float(pd.to_numeric(r.get(rating), errors="coerce")) for r in test])
+        for n in names:
+            s = o.get("scores", {}).get(n)
+            if s is None:
+                continue
+            for person in np.unique(people):
+                ix = (people == person) & np.isfinite(y)
+                if ix.sum() >= 5 and np.ptp(y[ix]) > 0 and np.ptp(s[ix]) > 0:
+                    rho[n].append(float(np.corrcoef(rankdata(s[ix]), rankdata(y[ix]))[0, 1]))
+    out["spearman_within_subject"] = {n: {"mean": round(float(np.mean(v)), 4), "ci95": bootstrap_ci(v),
+                                          "subjects": len(v)} for n, v in rho.items() if v}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2532,6 +2697,55 @@ def rules_on_unreliable(knowledge: dict, reliable: dict) -> set[str]:
                    for c in r["conditions"])}
 
 
+# État partagé avec les processus de l'expérience de pannes (hérité par fork).
+_FAIL_STATE: dict = {}
+
+
+# Une tâche de l'expérience de pannes : une panne, un niveau, une graine ; pour
+# chaque pli, détections et métriques par sujet de chaque système.
+def _failure_replicate(task: tuple) -> list:
+    kind, level, seed = task
+    st = _FAIL_STATE
+    raw_rows, by_person, pools, norm = st["raw_rows"], st["by_person"], st["pools"], st["norm"]
+    rng = np.random.default_rng(SEED + 1000 + seed)
+    inject_rng = np.random.default_rng(SEED + 2000 + seed)   # tirages propres à la panne
+    broken = [dict(r) for r in raw_rows]
+    hit = np.zeros(len(raw_rows), bool)
+    for person in sorted(by_person):
+        idx = by_person[person]
+        chosen = rng.choice(idx, int(round(level * len(idx))), replace=False) if idx else []
+        hit[list(chosen)] = True
+    for i in np.flatnonzero(hit):
+        broken[i] = inject_failure(raw_rows[i], kind, inject_rng, pools.get(raw_rows[i]["participant"]))
+    folds = []
+    for train, ids_test, alphas, p_train, prior, kb in st["prepared"]:
+        test_raw = [broken[i] for i in ids_test]
+        test = norm(test_raw)
+        reliable = [sensor_reliability(r, epistemic_belief(kb, z)) for r, z in zip(test_raw, test)]
+        detected = [not rel[st["sensor"][kind]] for rel, i in zip(reliable, ids_test) if hit[i]]
+        xtr, ytr = feature_matrix(train, ALL_FEATURES), [r["label"] for r in train]
+        xte = feature_matrix(test, ALL_FEATURES)
+        s, lab = ridge_arrays(xtr, ytr, xte, alphas["multi"])
+        scores = {"ridge_blind": s[:, lab.index("high")]}
+        masked = xte.copy()
+        for j, rel in enumerate(reliable):
+            for c, f in enumerate(ALL_FEATURES):
+                if not rel[MODALITY_OF[f]]:
+                    masked[j, c] = np.nan
+        s, lab = ridge_arrays(xtr, ytr, masked, alphas["multi"])
+        scores["ridge_imputed"] = s[:, lab.index("high")]
+        s, lab = routed_ridge(train, test, reliable, alphas)
+        scores["ridge_routed"] = s[:, lab.index("high")]
+        scores["noesis_sapping"] = np.asarray([rule_score(reason_with_rules(
+            EXPERT_AROUSAL, r, sapped=rules_on_unreliable(EXPERT_AROUSAL, rel)), prior)
+            for r, rel in zip(test, reliable)])
+        scores["noesis_no_sapping"] = np.asarray([rule_score(reason_with_rules(
+            EXPERT_AROUSAL, r), prior) for r in test])
+        folds.append((detected, {name: subject_metrics(test, sc, p_train)["per_subject"]
+                                 for name, sc in scores.items()}))
+    return folds
+
+
 # Rôle : expérience de pannes (critère principal « temps réel »).
 # Méthode : modèles appris sur des participants PROPRES ; pannes injectées sur
 # une fraction des essais de TEST de chaque participant (graines fixes), puis
@@ -2556,6 +2770,7 @@ def failure_experiment(raw_rows: list[dict], splits: list,
     clean = norm(raw_rows)
     systems = ("ridge_blind", "ridge_imputed", "ridge_routed", "noesis_sapping", "noesis_no_sapping")
     sensor = {"gsr_disconnected": "gsr", "gsr_short": "gsr", "ecg_lost": "ecg", "eeg_movement": "eeg"}
+    by_person = group_indices(raw_rows)
     pools = {}
     for a in artefacts_raw or []:
         if a.get("label") != "rest":
@@ -2564,9 +2779,7 @@ def failure_experiment(raw_rows: list[dict], splits: list,
     for k, (ids_train, ids_test) in enumerate(splits):   # alpha et prior appris une fois, sur le train propre
         train = [clean[i] for i in ids_train]
         cv = cross_validate(train, verbose=False)
-        people = sorted(set(r["participant"] for r in train))
-        p_train = float(np.mean([np.mean([r["label"] == "high" for r in train if r["participant"] == p])
-                                 for p in people]))
+        p_train = subject_prior_high(train)
         prior = float(np.mean([r["label"] == "high" for r in train]))
         kb = epistemic_kbs[k] if epistemic_kbs else None
         prepared.append((train, ids_test, cv["selected_alpha"], p_train, prior, kb))
@@ -2574,8 +2787,20 @@ def failure_experiment(raw_rows: list[dict], splits: list,
                           "normalisation par sujet recalculée après panne ; fiabilité = "
                           "plausibilité + croyance épistémique apprise (sujets d'entraînement)",
               "pipeline": PIPELINE, "epistemic": bool(epistemic_kbs), "kinds": {}}
+    # Une tâche par (panne, niveau, graine), calculée en parallèle : chacune a
+    # ses propres tirages (graines fixes), les sorties sont réassemblées dans
+    # l'ordre de la boucle séquentielle d'origine -> résultats identiques.
+    run = [k for k in kinds if not (k == "eeg_movement" and not pools)]
+    tasks = [(kind, level, seed) for kind in run for level in FAILURE_LEVELS
+             for seed in range(1 if level in (0.0, 1.0) else FAILURE_SEEDS)]
+    _FAIL_STATE.update(raw_rows=raw_rows, by_person=by_person, pools=pools,
+                       prepared=prepared, norm=norm, sensor=sensor)
+    try:
+        outputs = dict(zip(tasks, parallel_map(_failure_replicate, tasks)))
+    finally:
+        _FAIL_STATE.clear()
     for kind in kinds:
-        if kind == "eeg_movement" and not pools:
+        if kind not in run:
             report["kinds"][kind] = {"status": "SKIPPED_NO_ARTEFACT_WINDOWS"}
             continue
         per_level = {}
@@ -2585,43 +2810,10 @@ def failure_experiment(raw_rows: list[dict], splits: list,
             auc = {s: {} for s in systems}
             detected = []
             for seed in range(seeds):
-                rng = np.random.default_rng(SEED + 1000 + seed)
-                inject_rng = np.random.default_rng(SEED + 2000 + seed)   # tirages propres à la panne
-                broken = [dict(r) for r in raw_rows]
-                hit = np.zeros(len(raw_rows), bool)
-                for person in sorted({r["participant"] for r in raw_rows}):
-                    idx = [i for i, r in enumerate(raw_rows) if r["participant"] == person]
-                    chosen = rng.choice(idx, int(round(level * len(idx))), replace=False) if idx else []
-                    hit[list(chosen)] = True
-                for i in np.flatnonzero(hit):
-                    broken[i] = inject_failure(raw_rows[i], kind, inject_rng,
-                                               pools.get(raw_rows[i]["participant"]))
-                for train, ids_test, alphas, p_train, prior, kb in prepared:
-                    test_raw = [broken[i] for i in ids_test]
-                    test = norm(test_raw)
-                    reliable = [sensor_reliability(r, epistemic_belief(kb, z))
-                                for r, z in zip(test_raw, test)]
-                    detected += [not rel[sensor[kind]] for rel, i in zip(reliable, ids_test) if hit[i]]
-                    xtr, ytr = feature_matrix(train, ALL_FEATURES), [r["label"] for r in train]
-                    xte = feature_matrix(test, ALL_FEATURES)
-                    s, lab = ridge_arrays(xtr, ytr, xte, alphas["multi"])
-                    scores = {"ridge_blind": s[:, lab.index("high")]}
-                    masked = xte.copy()
-                    for j, rel in enumerate(reliable):
-                        for c, f in enumerate(ALL_FEATURES):
-                            if not rel[MODALITY_OF[f]]:
-                                masked[j, c] = np.nan
-                    s, lab = ridge_arrays(xtr, ytr, masked, alphas["multi"])
-                    scores["ridge_imputed"] = s[:, lab.index("high")]
-                    s, lab = routed_ridge(train, test, reliable, alphas)
-                    scores["ridge_routed"] = s[:, lab.index("high")]
-                    scores["noesis_sapping"] = np.asarray([rule_score(reason_with_rules(
-                        EXPERT_AROUSAL, r, sapped=rules_on_unreliable(EXPERT_AROUSAL, rel)), prior)
-                        for r, rel in zip(test, reliable)])
-                    scores["noesis_no_sapping"] = np.asarray([rule_score(reason_with_rules(
-                        EXPERT_AROUSAL, r), prior) for r in test])
-                    for name, sc in scores.items():
-                        for person, v in subject_metrics(test, sc, p_train)["per_subject"].items():
+                for fold_detected, fold_subjects in outputs[(kind, level, seed)]:
+                    detected += fold_detected
+                    for name, subj in fold_subjects.items():
+                        for person, v in subj.items():
                             ba[name].setdefault(person, []).append(v["ba"])
                             auc[name].setdefault(person, []).append(v["auc"])
             per_level[level] = {"ba": {s: {p: float(np.mean(v)) for p, v in ba[s].items()} for s in systems},
@@ -2791,16 +2983,76 @@ def label_theory_experiment(label_path: Path) -> dict:
 # Un seul code fonctionne localement et sur H100; le dossier de données
 # reste en lecture seule. Les fichiers générés sont des RÉSULTATS, non des
 # modules Python à ajouter au dépôt.
+# Rôle : analyser UNE cible (TARGET en cours) à partir des essais notés déjà
+# extraits ; sorties dans tdir. Renvoie l'évaluation et les traces de décision.
+def run_target(rated: list[dict], artefacts_raw: list[dict], tdir: Path) -> tuple[dict, list]:
+    tdir.mkdir(parents=True, exist_ok=True)
+    labeled = [dict(r, label=target_label(r) if BINARY else r["label"]) for r in rated]
+    labeled = [r for r in labeled if r["label"] is not None]
+    id_cols = ["participant", "recording", "marker", "video", "label", "cohort", "rating_scale"]
+    pd.DataFrame(labeled, columns=[*id_cols, *TABLE_FEATURES]).to_csv(
+        tdir / "labeled_features.tsv", sep="\t", index=False)
+    # Mêmes lignes, même ordre : les seuils des règles apprises s'y lisent.
+    scaled = normalize_by_participant(labeled) if NORMALIZE == "participant" else labeled
+    if NORMALIZE == "participant":
+        pd.DataFrame(scaled, columns=[*id_cols, *TABLE_FEATURES]).to_csv(
+            tdir / "labeled_features_zscore.tsv", sep="\t", index=False)
+    print(f"[CIBLE {TARGET}] {len(labeled)} essais étiquetés, "
+          f"{len({r['participant'] for r in labeled})} participants", flush=True)
+    if len({r["participant"] for r in labeled}) < 3 or len({r["label"] for r in labeled}) < 2:
+        print("[INFO] Pas assez de données étiquetées : aucune accuracy inventée.")
+        return {"status": "NO_SUPERVISED_EMOTION_EVALUATION", "labeled_windows": len(labeled),
+                "reason": ("Aucun modèle d'émotion n'est entraîné sur sample/ s'il manque "
+                           "labels(_train).csv et/ou emotion-video BDF.")}, []
+    artefacts = artefacts_raw
+    if NORMALIZE == "participant" and artefacts_raw:
+        # Fenêtres artefact exprimées par rapport aux essais émotionnels du sujet.
+        artefacts = normalize_by_participant(artefacts_raw, reference=labeled)
+        columns = ["participant", "recording", "instruction", "label", "onset_s", *TABLE_FEATURES]
+        pd.DataFrame(artefacts, columns=columns).to_csv(
+            tdir / "artefact_features_zscore.tsv", sep="\t", index=False)
+    try:
+        predictions, result, trace, knowledge = supervised_experiment(
+            labeled, scaled, artefacts, artefacts_raw)
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        return {"status": "INSUFFICIENT_TRAINING_DATA", "reason": str(exc)}, []
+    result["labeled_windows"] = len(labeled)
+    pd.DataFrame(predictions).to_csv(tdir / "predictions.tsv", sep="\t", index=False)
+    # Bases de connaissances apprises, au format du knowledge.json du lab :
+    # brute (port fidèle) et filtrée par stabilité inter-sujets (v27.1) ;
+    # une base par pli si HABS_FOLDS est actif.
+    for name, filename in (("raw", "learned_rules.json"),
+                           ("stable", "learned_rules_subject_stable.json")):
+        for kb in knowledge[name]:
+            kb["dataset"]["feature_table"] = (
+                "labeled_features_zscore.tsv" if NORMALIZE == "participant" else "labeled_features.tsv")
+        payload = {"folds": knowledge[name]} if FOLDS else knowledge[name][0]
+        (tdir / filename).write_text(json.dumps(payload, ensure_ascii=False, indent=2,
+                                                allow_nan=False), encoding="utf-8")
+    # Arguments épistémiques appris sur la tâche artefact, un par pli.
+    (tdir / "learned_epistemic_rules.json").write_text(
+        json.dumps({"folds": knowledge["epistemic"]}, ensure_ascii=False, indent=2,
+                   allow_nan=False), encoding="utf-8")
+    print(f"[RESULTATS {TARGET}]", json.dumps(result["headline"], ensure_ascii=False))
+    for k, v in result.get("permutation_test", {}).get("metrics", {}).items():
+        print(f"[PERMUTATION {TARGET}] {k}: observé {v['observed']} | nul moyen "
+              f"{v['null_mean']} | q95 {v['null_q95']} | p = {v['p_value']}")
+    return result, trace
+
+
+# Rôle : point d'entrée de la plateforme. Une seule extraction des essais notés
+# (deux notes par essai) et de la tâche artefact, puis une analyse complète par
+# cible de TARGETS (valence, puis arousal), le budget de temps étant partagé.
 def process(data_dir: Path, out_dir: Path) -> None:
+    global TARGET, BINARY, PERM_DEADLINE
     data_dir = Path(data_dir)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if not data_dir.is_dir():
         raise FileNotFoundError(f"Répertoire des données introuvable : {data_dir}")
     print("[HABS] Pipeline single-file multimodal + raisonnement NOESIS")
-    print(f"[HABS] Racine={data_dir}, sortie={out_dir}")
-    # Chronométrage par étape et par participant, écrit dans metrics.json :
-    # sert à dimensionner les jobs GPU (limite d'une heure) avant l'étape 4.
+    print(f"[HABS] Racine={data_dir}, sortie={out_dir}, participants={SUBSET}, cibles={TARGETS}")
+    # Chronométrage par étape et par participant, écrit dans metrics.json.
     timing, clock = {}, time.monotonic()
 
     def lap(name: str) -> None:
@@ -2818,6 +3070,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
     label_path = next((data_dir / n for n in ("labels_train.csv", "labels.csv")
                        if (data_dir / n).is_file()), None)
     print(f"[LABELS] fichier : {label_path.name if label_path else 'AUCUN'}")
+    TARGET, BINARY = TARGETS[0], TARGETS[0] in ("valence", "arousal")
     labels = index_labels(label_path) if label_path else {}
     per_participant = {}
     rated = collect_labeled(data_dir, labels, per_participant)
@@ -2827,27 +3080,34 @@ def process(data_dir: Path, out_dir: Path) -> None:
         timing["extraction_per_participant"] = {
             "participants": len(secs), "trials": sum(v["trials"] for v in per_participant.values()),
             "mean_s": round(float(np.mean(secs)), 2), "median_s": round(float(np.median(secs)), 2),
-            "max_s": round(float(np.max(secs)), 2),
+            "max_s": round(float(np.max(secs)), 2), "workers": permutation_workers(),
             "by_participant": {k: {**v, "seconds": round(v["seconds"], 2)} for k, v in per_participant.items()}}
-    pd.DataFrame(rated, columns=["participant", "recording", "marker", "video", "label",
-                                 "rating_valence", "rating_arousal", *TABLE_FEATURES]).to_csv(
+    # Cohorte (labels) et échelle de notes (entière / continue) de chaque participant.
+    cohort = {}
+    if label_path is not None and rated:
+        meta = pd.read_csv(label_path, usecols=["participant_id", "cohort"], low_memory=False)
+        meta = meta[["participant_id", "cohort"]].dropna().drop_duplicates("participant_id")
+        cohort = {str(k).strip(): int(v) for k, v in meta.values}
+    scale = {}
+    for r in rated:
+        for d in ("valence", "arousal"):
+            v = r.get(f"rating_{d}")
+            if v is not None and v == v:
+                scale[r["participant"]] = scale.get(r["participant"], True) and float(v).is_integer()
+    for r in rated:
+        r["cohort"] = cohort.get(r["participant"])
+        r["rating_scale"] = None if r["participant"] not in scale else (
+            "integer" if scale[r["participant"]] else "continuous")
+    pd.DataFrame(rated, columns=["participant", "recording", "marker", "video", "label", "cohort",
+                                 "rating_scale", "rating_valence", "rating_arousal", *TABLE_FEATURES]).to_csv(
         out_dir / "rated_features.tsv", sep="\t", index=False)
-    labeled = [r for r in rated if r["label"] is not None]
-    pd.DataFrame(labeled, columns=["participant", "recording", "marker", "video",
-                                        "label", *TABLE_FEATURES]).to_csv(
-        out_dir / "labeled_features.tsv", sep="\t", index=False)
-    # Mêmes lignes, même ordre : les seuils des règles apprises s'y lisent.
-    scaled = normalize_by_participant(labeled) if NORMALIZE == "participant" else labeled
-    if NORMALIZE == "participant":
-        pd.DataFrame(scaled, columns=["participant", "recording", "marker", "video",
-                                      "label", *TABLE_FEATURES]).to_csv(
-            out_dir / "labeled_features_zscore.tsv", sep="\t", index=False)
     report = {"mode": "LOCAL_SAMPLE_OR_SUPERVISED", "demo_windows": len(demo),
               "labels_file": label_path.name if label_path else None,
-              "labeled_windows": len(labeled), "sampling": {
-                  "max_participants": MAX_PARTICIPANTS,
-                  "max_trials_per_recording": MAX_TRIALS,
-                  "window_seconds": WINDOW_SECONDS},
+              "rated_windows": len(rated), "participants": len({r["participant"] for r in rated}),
+              "participant_subset": SUBSET, "targets": TARGETS,
+              "sampling": {"max_participants": MAX_PARTICIPANTS or None,
+                           "max_trials_per_recording": MAX_TRIALS,
+                           "window_seconds": WINDOW_SECONDS},
               "source_code": "process.py only"}
     # Théorie experte du label final (Dataset Paper) : tableau seul, sans BDF.
     if label_path is not None and os.getenv("HABS_LABEL_THEORY", "1") == "1":
@@ -2867,65 +3127,39 @@ def process(data_dir: Path, out_dir: Path) -> None:
                       "recording": row["recording"], "onset_s": row["onset_s"],
                       "reasoning_type": "SIGNAL_QUALITY_ONLY", **quality})
     report["sample_quality"] = dict(Counter(r["quality_assessment"] for r in demo))
-    # On écrit aussi le verdict logique directement dans le TSV du sample.
     pd.DataFrame(demo, columns=["participant", "recording", "task", "instruction",
-                                     "onset_s", "quality_assessment", *TABLE_FEATURES]).to_csv(
+                                "onset_s", "quality_assessment", *TABLE_FEATURES]).to_csv(
         out_dir / "demo_features.tsv", sep="\t", index=False)
-    if len(set(r["participant"] for r in labeled)) >= 3 and len(set(
-            r["label"] for r in labeled)) >= 2:
-        # Tâche artefact des mêmes participants : base des arguments épistémiques.
-        artefacts = collect_artefacts(data_dir, {r["participant"] for r in labeled}) if EPISTEMIC else []
-        columns = ["participant", "recording", "instruction", "label", "onset_s", *TABLE_FEATURES]
-        pd.DataFrame(artefacts, columns=columns).to_csv(
+    # Tâche artefact des mêmes participants (une seule lecture pour toutes les
+    # cibles) : base des arguments épistémiques.
+    artefacts_raw = []
+    if EPISTEMIC and len({r["participant"] for r in rated}) >= 3:
+        artefacts_raw = collect_artefacts(data_dir, {r["participant"] for r in rated})
+        pd.DataFrame(artefacts_raw, columns=["participant", "recording", "instruction", "label",
+                                             "onset_s", *TABLE_FEATURES]).to_csv(
             out_dir / "artefact_features.tsv", sep="\t", index=False)
-        artefacts_raw = artefacts        # valeurs brutes : pannes « eeg_movement »
-        if NORMALIZE == "participant" and artefacts:
-            artefacts = normalize_by_participant(artefacts, reference=labeled)
-            pd.DataFrame(artefacts, columns=columns).to_csv(
-                out_dir / "artefact_features_zscore.tsv", sep="\t", index=False)
-        report["artefact_windows"] = len(artefacts)
-        lap("artefacts")
-        try:
-            predictions, result, prediction_trace, knowledge = supervised_experiment(
-                labeled, scaled, artefacts, artefacts_raw)
-            lap("analysis")
-            trace.extend(prediction_trace)
-            report["evaluation"] = result
-            pd.DataFrame(predictions).to_csv(out_dir / "predictions.tsv",
-                                             sep="\t", index=False)
-            # Bases de connaissances apprises, au format du knowledge.json du lab :
-            # brute (port fidèle) et filtrée par stabilité inter-sujets (v27.1) ;
-            # une base par pli si HABS_FOLDS est actif.
-            for name, filename in (("raw", "learned_rules.json"),
-                                   ("stable", "learned_rules_subject_stable.json")):
-                for kb in knowledge[name]:
-                    kb["dataset"]["feature_table"] = (
-                        "labeled_features_zscore.tsv" if NORMALIZE == "participant"
-                        else "labeled_features.tsv")
-                payload = {"folds": knowledge[name]} if FOLDS else knowledge[name][0]
-                (out_dir / filename).write_text(
-                    json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
-                    encoding="utf-8")
-            # Arguments épistémiques appris sur la tâche artefact, un par pli ;
-            # leurs lignes de provenance renvoient à artefact_features*.tsv.
-            (out_dir / "learned_epistemic_rules.json").write_text(
-                json.dumps({"folds": knowledge["epistemic"]}, ensure_ascii=False, indent=2,
-                           allow_nan=False), encoding="utf-8")
-            print("[RESULTATS]", json.dumps(result["headline"], ensure_ascii=False))
-            for k, v in result.get("permutation_test", {}).get("metrics", {}).items():
-                print(f"[PERMUTATION] {k}: observé {v['observed']} | nul moyen "
-                      f"{v['null_mean']} | q95 {v['null_q95']} | p = {v['p_value']}")
-        except (ValueError, np.linalg.LinAlgError) as exc:
-            report["evaluation"] = {"status": "INSUFFICIENT_TRAINING_DATA",
-                                     "reason": str(exc)}
-    else:
-        report["evaluation"] = {
-            "status": "NO_SUPERVISED_EMOTION_EVALUATION",
-            "reason": ("Aucun modèle d'émotion n'est entraîné sur sample/ "
-                       "s'il manque labels(_train).csv et/ou emotion-video BDF. "
-                       "C'est normal : seuls resting-state / artefact permettent "
-                       "ici une exploration descriptive.")}
-        print("[INFO] Pas assez de données étiquetées : aucune accuracy inventée.")
+    report["artefact_windows"] = len(artefacts_raw)
+    lap("artefacts")
+    evaluations = {}
+    for i, target in enumerate(TARGETS):
+        TARGET, BINARY = target, target in ("valence", "arousal")
+        # Budget restant partagé à parts égales entre les cibles restantes.
+        now = time.monotonic()
+        PERM_DEADLINE = now + max(0.0, START + TIME_BUDGET_S - now) / (len(TARGETS) - i)
+        tdir = out_dir / target if len(TARGETS) > 1 else out_dir
+        evaluations[target], target_trace = run_target(rated, artefacts_raw, tdir)
+        if len(TARGETS) > 1:
+            with (tdir / "reasoning.jsonl").open("w", encoding="utf-8") as f:
+                for entry in target_trace:
+                    f.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
+        else:
+            trace.extend(target_trace)
+        lap(f"analysis_{target}")
+    PERM_DEADLINE = None
+    report["evaluations"] = evaluations
+    if len(TARGETS) == 1:
+        report["evaluation"] = evaluations[TARGETS[0]]
+    report["preregistered"] = {t: e["preregistered"] for t, e in evaluations.items() if "preregistered" in e}
     with (out_dir / "reasoning.jsonl").open("w", encoding="utf-8") as f:
         for entry in trace:
             f.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
@@ -2937,11 +3171,14 @@ def process(data_dir: Path, out_dir: Path) -> None:
           f"extraction par participant : "
           f"{ {k: v for k, v in timing.get('extraction_per_participant', {}).items() if k != 'by_participant'} } "
           f"| machine {report['machine']}", flush=True)
+    for t, v in report["preregistered"].items():
+        print(f"[PRE-ENREGISTRE] {t} critère {v['criterion']} : {'ATTEINT' if v['met'] else 'NON ATTEINT'} "
+              f"(AUC {v['observed_auc']}, p = {v['p_value']}, {v['replicates']} réplicats)", flush=True)
     (out_dir / "metrics.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False),
         encoding="utf-8")
-    print("[HABS] Terminé. Consulter demo_features.tsv et metrics.json, puis "
-          "predictions.tsv / learned_rules.json / reasoning.jsonl si labels présents.")
+    print("[HABS] Terminé. Consulter metrics.json (critères pré-enregistrés), puis, par cible, "
+          "predictions.tsv / learned_rules.json / reasoning.jsonl.")
 
 
 # Rôle : vérifier sans EEG externe les invariants déterministes essentiels.
