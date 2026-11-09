@@ -26,6 +26,13 @@ Compatibilité
 Commande locale : habs run --data ./sample --out ./out
 Auto-tests sans données BDF : python process.py --self-test
 
+Expérience indépendante à 12 émotions (hors ligne, exploratoire, H4 inchangé) :
+HABS_SOURCE=CURATED HABS_E12_SUBSET=dev python process.py --emotion12 --data data --out out/emotion12
+Contrat HABS : HABS_EXPERIMENT=emotion12 active la même voie dans process().
+Cache réutilisable : HABS_E12_FEATURES=out/emotion12/features.tsv.
+Sorties : scores/classes TSV, probabilités, confusion, rapport, PDF et PowerPoint
+(rendu facultatif via matplotlib et python-pptx). Les performances ne sont pas garanties.
+
 Pour un jeu de données complet, les plafonds sont configurables sans éditer le
 code : HABS_MAX_PARTICIPANTS=20 HABS_MAX_TRIALS=18 habs run --data ./data --out ./out
 
@@ -3045,6 +3052,12 @@ def run_target(rated: list[dict], artefacts_raw: list[dict], tdir: Path) -> tupl
 # cible de TARGETS (valence, puis arousal), le budget de temps étant partagé.
 def process(data_dir: Path, out_dir: Path) -> None:
     global TARGET, BINARY, PERM_DEADLINE
+    if os.getenv('HABS_EXPERIMENT', '').lower() == 'noesis_full':
+        noesis_full_process(Path(data_dir), Path(out_dir))
+        return
+    if os.getenv('HABS_EXPERIMENT', '').lower() == 'emotion12':
+        emotion12_process(Path(data_dir), Path(out_dir))
+        return
     data_dir = Path(data_dir)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3186,6 +3199,1822 @@ def process(data_dir: Path, out_dir: Path) -> None:
 # une attaque NOESIS doit bloquer un candidat, tandis qu'une méta-attaque
 # doit neutraliser l'arête attaquée. Un contrôle de découpage vérifie que les
 # participants du train et du test restent disjoints.
+# ---------------------------------------------------------------------------
+# Expérience indépendante : 12 émotions, double lecture EEG et fusion temporelle.
+# H4 reste inchangé. --emotion12 ou HABS_EXPERIMENT=emotion12 active cette voie.
+# Candidat de recherche, pas une preuve d'invention ou de supériorité.
+# ---------------------------------------------------------------------------
+E12_EXPERTS = ('raw', 'clean', 'spatial', 'ecg', 'gsr', 'resp')
+E12_ALPHAS = (8., 64., 512.)
+
+
+def e12_metrics(y: np.ndarray, pred: np.ndarray) -> dict:
+    cm = np.zeros((12, 12), dtype=int)
+    np.add.at(cm, (y, pred), 1)
+    support, predicted = cm.sum(1), cm.sum(0)
+    tp = cm.diagonal()
+    recall = np.divide(tp, support, out=np.zeros(12), where=support > 0)
+    f1 = np.divide(2 * tp, support + predicted, out=np.zeros(12), where=(support + predicted) > 0)
+    return {'accuracy': float(tp.sum() / max(1, len(y))),
+            'macro_f1_12': float(f1.mean()),
+            'balanced_accuracy_present': float(recall[support > 0].mean()) if support.any() else None,
+            'classes_present': int((support > 0).sum()),
+            'classes_predicted': int((predicted > 0).sum()),
+            'confusion': cm.tolist(),
+            'per_class': {c: {'support': int(support[i]), 'predicted': int(predicted[i]),
+                              'recall': float(recall[i]) if support[i] else None,
+                              'f1': float(f1[i])} for i, c in enumerate(EMOTIONS)}}
+
+
+def e12_splits(rows: list[dict], joint: bool = False, k: int = 4) -> list:
+    people = sorted({r['participant'] for r in rows})
+    if len(people) < 4:
+        raise ValueError('Emotion12 exige au moins 4 participants pour la CV imbriquée.')
+    subjects = np.random.default_rng(SEED).permutation(people)
+    videos = sorted({str(r['video']).lower().split('/')[-1] for r in rows})
+    buckets = [set(v) for v in np.array_split(np.random.default_rng(SEED + 1).permutation(videos), 2)]
+    splits = []
+    for held in np.array_split(subjects, min(k, len(people))):
+        held = set(held)
+        for vb in (buckets if joint else [set()]):
+            tr, te = [], []
+            for i, r in enumerate(rows):
+                video = str(r['video']).lower().split('/')[-1]
+                if r['participant'] in held and (not joint or video in vb):
+                    te.append(i)
+                elif r['participant'] not in held and (not joint or video not in vb):
+                    tr.append(i)
+            if not te or len({rows[i]['participant'] for i in tr}) < 2:
+                raise ValueError('Pli vide ou trop peu de sujets après exclusion des vidéos.')
+            splits.append((np.asarray(tr, int), np.asarray(te, int)))
+    return splits
+
+
+def e12_fit(x: np.ndarray, y: np.ndarray, test: np.ndarray, alpha: float,
+            balanced: bool = True) -> np.ndarray:
+    z, ztest = ridge_prepare(x, test)
+    counts = np.bincount(y, minlength=12)
+    weights = 1 / np.maximum(counts[y], 1) if balanced else np.ones(len(y))
+    weights /= weights.mean()
+    zw = z * np.sqrt(weights[:, None])
+    gram = zw.T @ zw + np.diag([0.] + [alpha] * (z.shape[1] - 1))
+    targets = np.eye(12)[y]
+    logits = ztest @ np.linalg.solve(gram, z.T @ (targets * weights[:, None]))
+    logits[:, counts == 0] = -np.inf
+    logits -= logits.max(1, keepdims=True)
+    p = np.exp(logits)
+    return p / p.sum(1, keepdims=True)
+
+
+def e12_temperature(p: np.ndarray, temperature: float) -> np.ndarray:
+    logits = np.log(np.maximum(p, 1e-30)) / temperature
+    logits -= logits.max(1, keepdims=True)
+    out = np.exp(logits) * (p > 0)
+    return out / out.sum(1, keepdims=True)
+
+
+def e12_fuse(p: np.ndarray, q: np.ndarray, weights: np.ndarray,
+             prior: np.ndarray, penalty: float) -> np.ndarray:
+    """Deux premières lectures = EEG avant/après nettoyage ; aucune étiquette ici."""
+    effective = np.clip(q, 0, 1) * weights[None, :]
+    midpoint = (p[:, 0] + p[:, 1]) / 2
+    js = sum(np.sum(v * (np.log(np.maximum(v, 1e-30)) -
+                        np.log(np.maximum(midpoint, 1e-30))), axis=1)
+             for v in (p[:, 0], p[:, 1])) / 2
+    # L'absence d'une lecture ne doit pas pénaliser arbitrairement l'autre.
+    both = (q[:, 0] > 0) & (q[:, 1] > 0)
+    effective[:, :min(3, p.shape[1])] *= np.exp(-penalty * js * both)[:, None]
+    total = effective.sum(1, keepdims=True)
+    out = np.sum(p * effective[:, :, None], axis=1) / np.maximum(total, 1e-30)
+    return np.where(total > 0, out, prior[None, :])
+
+
+def e12_clean(x: np.ndarray, fs: float) -> tuple:
+    """Filtre hors ligne ; rejette les canaux plats/saturés sans inventer de signal."""
+    from scipy.signal import detrend
+    finite = np.isfinite(x).all(1)
+    safe = np.where(np.isfinite(x), x, 0.)
+    centered = detrend(safe, axis=1)
+    sd = centered.std(1)
+    spread = np.percentile(centered, 99, axis=1) - np.percentile(centered, 1, axis=1)
+    keep = finite & (sd > .05) & (sd < 150.) & (spread < 450.)
+    if keep.sum() < 4 or fs <= 90:
+        return np.empty((0, x.shape[1])), keep * False, 0.
+    filtered = sosfiltfilt(butter(3, [1., 42.], fs=fs, btype='bandpass', output='sos'),
+                         centered[keep], axis=1)
+    filtered -= np.median(filtered, axis=0, keepdims=True)
+    return filtered, keep, float(keep.mean())
+
+
+def e12_signal_features(raw: dict) -> tuple[dict, dict]:
+    """Caractéristiques uniquement du signal. Fenêtres alignées 0–4, 3–7, 6–10 s."""
+    x, names, fs = raw['eeg'], raw['eeg_names'], raw['eeg_fs']
+    features, quality = {}, {m: 0. for m in E12_EXPERTS}
+    legacy = eeg_features(x[:, round(fs):round(7 * fs)], names, fs)
+    features.update({f'raw__{k}': legacy.get(k, np.nan) for k in EEG_FEATURES})
+    clean, keep, q = e12_clean(x, fs)
+    quality['raw'] = max(0., 1 - legacy['eeg_bad_channel_fraction'] - legacy['eeg_flat_channel_fraction'])
+    quality['clean'] = quality['spatial'] = q
+    if q:
+        selected = [n for n, ok in zip(names, keep) if ok]
+        for j, (a, b) in enumerate(((0, 4), (3, 7), (6, 10))):
+            part = clean[:, round(a * fs):round(b * fs)]
+            f = eeg_features(part, selected, fs)
+            features.update({f'clean__w{j}_{k}': f.get(k, np.nan) for k in EEG_FEATURES})
+        freq, psd = welch(clean, fs=fs, nperseg=round(2 * fs), axis=1)
+        band_mask = (freq >= 1) & (freq <= 42)
+        total = np.trapezoid(psd[:, band_mask], x=freq[band_mask], axis=1)
+        for band, (lo, hi) in BANDS.items():
+            mask = (freq >= lo) & (freq <= hi)
+            power = np.trapezoid(psd[:, mask], x=freq[mask], axis=1)
+            # Spectres relatifs par électrode : conserve la topographie perdue par les médianes.
+            for name, value in zip(selected, power / np.maximum(total, 1e-20)):
+                features[f'spatial__{name}_{band}'] = float(np.log(max(value, 1e-12)))
+    for modality in ('ecg', 'gsr', 'resp'):
+        stream = raw.get(modality)
+        if stream is None:
+            continue
+        signal, rate, unit = stream
+        if not np.isfinite(signal).all() or np.ptp(signal) <= 1e-10:
+            continue
+        quality[modality] = 1.
+        if modality == 'gsr':
+            # La tension n'est PAS une conductance. Descripteurs de forme invariants
+            # à une transformation affine positive ; pas de table tension->µS supposée.
+            if unit.lower() not in ('uv', 'µv', 'μv', 'mv', 'v', 'us', 'µs', 'μs'):
+                quality[modality] = 0.
+                continue
+            scale = max(float(np.std(signal)), 1e-12)
+            v = (signal - np.median(signal)) / scale
+            for j, (a, b) in enumerate(((0, 4), (3, 7), (6, 10))):
+                part = v[round(a * rate):round(b * rate)]
+                t = np.arange(len(part)) / rate; t -= t.mean()
+                features[f'gsr__w{j}_level'] = float(np.median(part))
+                features[f'gsr__w{j}_slope'] = float(t @ (part - part.mean()) / max(t @ t, 1e-12))
+                features[f'gsr__w{j}_spread'] = float(np.std(part))
+        elif modality == 'ecg':
+            for j, (a, b) in enumerate(((0, 6), (4, 10), (0, 10))):
+                part = signal[round(a * rate):round(b * rate)]
+                f = physiological_features({'ecg': (part, rate, unit)})
+                for name in ('ecg_bpm', 'ecg_rr_variability'):
+                    features[f'ecg__w{j}_{name}'] = f[name]
+            quality[modality] = float(np.isfinite(features.get('ecg__w2_ecg_bpm', np.nan)))
+        else:
+            # 10 s restent courts pour la respiration : descripteurs, pas une HRV clinique.
+            v = (signal - np.median(signal)) / max(float(np.std(signal)), 1e-12)
+            for j, (a, b) in enumerate(((0, 4), (3, 7), (6, 10))):
+                part = v[round(a * rate):round(b * rate)]
+                features[f'resp__w{j}_level'] = float(np.mean(part))
+                features[f'resp__w{j}_spread'] = float(np.std(part))
+    return features, quality
+
+
+def e12_collect(data_dir: Path, out_dir: Path) -> tuple[list[dict], dict]:
+    import pyedflib
+    global TARGET, BINARY
+    label_path = next((data_dir / n for n in ('labels_train.csv', 'labels.csv')
+                       if (data_dir / n).is_file()), None)
+    if label_path is None:
+        raise ValueError('Emotion12 nécessite labels_train.csv ou labels.csv et les BDF emotion-video.')
+    previous = TARGET, BINARY
+    try:
+        TARGET, BINARY = 'emotion', False
+        labels = index_labels(label_path)
+    finally:
+        TARGET, BINARY = previous
+    source = os.getenv('HABS_SOURCE', 'PREPROCESSED' if (data_dir / 'PREPROCESSED').is_dir() else 'CURATED').upper()
+    subset = os.getenv('HABS_E12_SUBSET', 'dev').lower()
+    if source not in ('CURATED', 'PREPROCESSED') or subset not in ('dev', 'confirmation', 'all'):
+        raise ValueError('HABS_SOURCE / HABS_E12_SUBSET invalide.')
+    audit = {'source': source, 'subset': subset, 'skipped': [], 'recordings': [],
+             'calibration': Counter(), 'class_order': list(EMOTIONS), 'extraction_version': 1,
+             'labels_sha256': hashlib.sha256(label_path.read_bytes()).hexdigest()}
+    rows, people = [], set()
+    for bdf in sorted(data_dir.glob(f'{source}/P*/P*_task-emotion-video_*.bdf')):
+        person = bdf.parent.name
+        if (subset == 'dev' and person not in DEV_PARTICIPANTS) or (
+                subset == 'confirmation' and person in DEV_PARTICIPANTS):
+            continue
+        if MAX_PARTICIPANTS and person not in people and len(people) >= MAX_PARTICIPANTS:
+            continue
+        people.add(person)
+        day = normal_day(bdf.name.split('_day-')[-1].split('_')[0])
+        events = session_events(bdf, 'emotion-video')
+        meta = json.loads(bdf.with_name(bdf.name.split('_task-')[0] + '_metadata.json').read_text())
+        segments = meta['dataset_export']['segments']
+        reference = {}
+        rest = segments.get('resting-state', {})
+        # Le repos doit être entièrement antérieur au segment vidéo. L'artefact de
+        # P001 est POSTÉRIEUR : interdit ici comme calibration personnalisée causale.
+        rest_path = bdf.with_name(rest.get('file', 'missing.bdf'))
+        if (rest_path.is_file() and rest.get('metadata_time_origin_s', np.inf) +
+                rest.get('duration_s', 0) <= segments['emotion-video']['metadata_time_origin_s']):
+            try:
+                with pyedflib.EdfReader(str(rest_path)) as reader:
+                    layout = sensor_layout(rest_path, reader)
+                    samples = []
+                    for start in np.arange(0, min(60., reader.getFileDuration()) - 10., 10.):
+                        f, _ = e12_signal_features(read_window(reader, layout, float(start), 10.))
+                        samples.append(f)
+                    if samples:
+                        for key in set().union(*(r.keys() for r in samples)):
+                            values = [r[key] for r in samples if key in r and np.isfinite(r[key])]
+                            if values:
+                                reference[key] = float(np.median(values))
+            except (OSError, ValueError) as exc:
+                audit['skipped'].append({'file': rest_path.name, 'reason': str(exc)})
+        count = 0
+        with pyedflib.EdfReader(str(bdf)) as reader:
+            layout = sensor_layout(bdf, reader)
+            duration = reader.getFileDuration()
+            for event, onset in events:
+                video = str(event.get('media_file', '')).strip().lower().split('/')[-1]
+                info = labels.get((person, day, int(event['marker_id']), video))
+                if info is None or info['label'] not in EMOTIONS or count >= MAX_TRIALS:
+                    continue
+                if float(event.get('duration_s') or 0) < 9.99 or onset + 10 > duration:
+                    audit['skipped'].append({'file': bdf.name, 'marker': event['marker_id'], 'reason': 'moins de 10 s'})
+                    continue
+                try:
+                    raw = read_window(reader, layout, onset, 10.)
+                    f, q = e12_signal_features(raw)
+                    # Référence Claude extraite sur exactement les mêmes essais.
+                    old = featurize_window(reader, layout, onset + 1, 6.)
+                    f.update({f'baseline__{key}': old.get(key, np.nan) for key in ALL_FEATURES})
+                    f.update({key.split('__')[0] + '__rest_' + key.split('__', 1)[1]: value - reference[key]
+                              for key, value in list(f.items()) if key in reference and not key.startswith('raw__')})
+                    rows.append({'participant': person, 'recording': bdf.stem, 'day': day,
+                                 'marker': int(event['marker_id']), 'video': video, 'label': info['label'],
+                                 'onset_s': onset, 'rest_available': bool(reference), **f,
+                                 **{f'quality__{m}': q[m] for m in E12_EXPERTS}})
+                    audit['calibration']['preceding_rest' if reference else 'train_statistics_only'] += 1
+                    count += 1
+                except (ValueError, OSError) as exc:
+                    audit['skipped'].append({'file': bdf.name, 'marker': event['marker_id'], 'reason': str(exc)})
+        audit['recordings'].append({'file': bdf.name, 'trials': count})
+        print(f'[EMOTION12] {bdf.name}: {count} essais, repos antérieur={bool(reference)}', flush=True)
+    if not rows:
+        raise ValueError(f'Aucun essai dans {source}, sous-ensemble {subset}. Vérifier les fichiers locaux.')
+    path = out_dir / 'features.tsv'
+    pd.DataFrame(rows).to_csv(path, sep='\t', index=False)
+    audit['features_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+    audit['class_counts'] = dict(Counter(r['label'] for r in rows))
+    (out_dir / 'extraction.json').write_text(json.dumps(audit, indent=2, ensure_ascii=False))
+    return rows, audit
+
+
+def e12_tuned_model(x: np.ndarray, y: np.ndarray, people: np.ndarray, test: np.ndarray,
+                    balanced: bool = True) -> tuple:
+    from scipy.optimize import minimize_scalar
+    inner = np.array_split(np.random.default_rng(SEED + 2).permutation(sorted(set(people))),
+                           min(3, len(set(people))))
+    oof = {a: np.zeros((len(y), 12)) for a in E12_ALPHAS}
+    for held in inner:
+        val = np.isin(people, held); train = ~val
+        for a in E12_ALPHAS:
+            oof[a][val] = e12_fit(x[train], y[train], x[val], a, balanced)
+    score = {a: e12_metrics(y, p.argmax(1))['macro_f1_12'] for a, p in oof.items()}
+    alpha = max(E12_ALPHAS, key=lambda a: (score[a], a))
+    def loss(log_temperature):
+        p = e12_temperature(oof[alpha], np.exp(log_temperature))
+        return -float(np.log(np.maximum(p[np.arange(len(y)), y], 1e-30)).mean())
+    opt = minimize_scalar(loss, bounds=(-3., 3.), method='bounded')
+    temperature = float(np.exp(opt.x))
+    return (e12_temperature(e12_fit(x, y, test, alpha, balanced), temperature),
+            e12_temperature(oof[alpha], temperature),
+            {'alpha': alpha, 'temperature': temperature, 'inner_macro_f1_12': score[alpha]})
+
+
+def e12_evaluate(rows: list[dict], joint: bool = False) -> tuple[dict, dict]:
+    """Toute sélection est imbriquée. Les labels des lignes test ne sont lus qu'au bilan."""
+    keys = sorted(set().union(*(r.keys() for r in rows)))
+    columns = {m: [c for c in keys if c.startswith(m + '__')] for m in E12_EXPERTS}
+    columns['claude_ridge'] = [f'baseline__{c}' for c in ALL_FEATURES]
+    columns['claude_balanced'] = columns['claude_ridge']
+    columns['early_fusion'] = sum((columns[m] for m in E12_EXPERTS), [])
+    matrices = {m: feature_matrix(rows, cols) for m, cols in columns.items()}
+    y = np.asarray([EMOTIONS.index(r['label']) for r in rows])
+    people = np.asarray([r['participant'] for r in rows])
+    q = feature_matrix(rows, [f'quality__{m}' for m in E12_EXPERTS])
+    q = np.clip(np.nan_to_num(q), 0, 1)
+    # Un expert sans caractéristiques observées n'obtient jamais de poids.
+    for j, m in enumerate(E12_EXPERTS):
+        q[:, j] *= np.isfinite(matrices[m]).any(1)
+    names = [*columns, 'majority', 'uniform_fusion', 'quality_fusion', 'stability_fusion']
+    probabilities = {m: np.zeros((len(rows), 12)) for m in names}
+    seen = np.zeros(len(rows), int); folds = []
+    for fi, (tr, te) in enumerate(e12_splits(rows, joint=joint)):
+        model_info, val_predictions, test_predictions = {}, {}, {}
+        for name, x in matrices.items():
+            pt, pv, info = e12_tuned_model(x[tr], y[tr], people[tr], x[te], balanced=name != 'claude_ridge')
+            model_info[name], val_predictions[name], test_predictions[name] = info, pv, pt
+            probabilities[name][te] = pt
+        pval = np.stack([val_predictions[m] for m in E12_EXPERTS], axis=1)
+        ptest = np.stack([test_predictions[m] for m in E12_EXPERTS], axis=1)
+        scores = np.asarray([model_info[m]['inner_macro_f1_12'] for m in E12_EXPERTS])
+        weights = np.exp(6 * (scores - scores.max()))
+        counts = np.bincount(y[tr], minlength=12).astype(float)
+        prior = (counts + 1) / (len(tr) + 12)
+        penalties = (0., 2., 8.)
+        chosen = max(penalties, key=lambda penalty: (
+            e12_metrics(y[tr], e12_fuse(pval, q[tr], weights, prior, penalty).argmax(1))['macro_f1_12'], -penalty))
+        probabilities['majority'][te, counts.argmax()] = 1.
+        probabilities['uniform_fusion'][te] = e12_fuse(ptest, (q[te] > 0).astype(float), np.ones(6), prior, 0.)
+        probabilities['quality_fusion'][te] = e12_fuse(ptest, q[te], weights, prior, 0.)
+        probabilities['stability_fusion'][te] = e12_fuse(ptest, q[te], weights, prior, chosen)
+        seen[te] += 1
+        folds.append({'fold': fi, 'train_participants': sorted(set(people[tr])),
+                      'test_participants': sorted(set(people[te])), 'train_trials': len(tr), 'test_trials': len(te),
+                      'train_classes': [EMOTIONS[i] for i in np.flatnonzero(counts)],
+                      'test_videos_seen_in_train_fraction': float(np.mean([
+                          rows[i]['video'] in {rows[j]['video'] for j in tr} for i in te])),
+                      'penalty': chosen, 'weights': dict(zip(E12_EXPERTS, weights.tolist())), 'models': model_info})
+        print(f'[EMOTION12 CV] {"sujets+vidéos" if joint else "sujets"} pli {fi + 1}, '
+              f'train={len(tr)} test={len(te)} pénalité={chosen}', flush=True)
+    if not np.all(seen == 1):
+        raise AssertionError('Chaque essai doit être testé exactement une fois.')
+    metrics = {name: e12_metrics(y, p.argmax(1)) for name, p in probabilities.items()}
+    for name, p in probabilities.items():
+        metrics[name]['log_loss'] = -float(np.log(np.maximum(p[np.arange(len(y)), y], 1e-30)).mean())
+        metrics[name]['brier'] = float(np.mean(np.sum((p - np.eye(12)[y]) ** 2, axis=1)))
+    # Incertitude par rééchantillonnage des SUJETS, évaluée sur les prédictions OOF figées.
+    # Ce CI ne réentraîne pas les modèles et n'est pas un test par permutation.
+    cms = {}
+    comparators = ('claude_ridge', 'claude_balanced', 'early_fusion', 'quality_fusion')
+    for name in (*comparators, 'stability_fusion'):
+        cms[name] = np.asarray([e12_metrics(y[people == person], probabilities[name][people == person].argmax(1))['confusion']
+                                for person in sorted(set(people))])
+    def macro(cm):
+        denom = cm.sum(0) + cm.sum(1)
+        return float(np.divide(2 * cm.diagonal(), denom, out=np.zeros(12), where=denom > 0).mean())
+    rng = np.random.default_rng(SEED + 3)
+    boot = {name: [] for name in comparators}
+    for _ in range(1000):
+        ix = rng.integers(0, len(cms['stability_fusion']), len(cms['stability_fusion']))
+        candidate = macro(cms['stability_fusion'][ix].sum(0))
+        for name in boot:
+            boot[name].append(candidate - macro(cms[name][ix].sum(0)))
+    comparisons = {name: {'delta_macro_f1_12': metrics['stability_fusion']['macro_f1_12'] - metrics[name]['macro_f1_12'],
+                          'paired_subject_bootstrap_ci95': np.quantile(values, [.025, .975]).tolist()}
+                   for name, values in boot.items()}
+    return {'protocol': 'crossed participant/video holdout' if joint else 'participant holdout',
+            'folds': folds, 'metrics': metrics, 'comparisons': comparisons,
+            'feature_counts': {m: len(c) for m, c in columns.items()}}, probabilities
+
+
+def e12_documents(report: dict, out_dir: Path) -> None:
+    """Livrables de recherche, générés à partir des résultats, jamais de chiffres inventés."""
+    evaluation = report['evaluations']['subjects']
+    metrics = evaluation['metrics']; candidate = metrics['stability_fusion']
+    primary = evaluation['comparisons']['claude_ridge']
+    ci = primary['paired_subject_bootstrap_ci95']
+    interpretation = ('Le gain principal reste incertain : son intervalle inclut zéro.' if ci[0] <= 0 <= ci[1]
+                      else 'Le contraste exploratoire doit être confirmé sur de nouveaux sujets.')
+    score_rows, class_rows = [], []
+    for protocol, result in report['evaluations'].items():
+        for model, result_metrics in result['metrics'].items():
+            score_rows.append({'protocol': protocol, 'model': model,
+                               **{k: result_metrics[k] for k in ('macro_f1_12', 'accuracy', 'classes_predicted', 'log_loss', 'brier')}})
+            for emotion, values in result_metrics['per_class'].items():
+                class_rows.append({'protocol': protocol, 'model': model, 'class': emotion, **values})
+    pd.DataFrame(score_rows).to_csv(out_dir / 'scores.tsv', sep='\t', index=False)
+    pd.DataFrame(class_rows).to_csv(out_dir / 'classes.tsv', sep='\t', index=False)
+    lines = ['# Emotion12 : double lecture EEG et fusion temporelle', '',
+             '**Statut : étude exploratoire de développement.**', '',
+             f"{report['trials']} essais, {report['participants']} identifiants participants, source {report['extraction']['source']}.",
+             '', '## Résumé',
+             'Nous évaluons une fusion de lectures EEG avant/après nettoyage et de signaux ECG, GSR et respiration. '
+             'La qualité physique et le désaccord EEG modulent les contributions. Les fenêtres temporelles '
+             'décrivent la dynamique de la réponse, sans prétendre identifier un délai physiologique causal.',
+             f"Macro-F1 de la méthode proposée : {candidate['macro_f1_12']:.4f}. "
+             f"Classes prédites : {candidate['classes_predicted']}/12. {interpretation}",
+             '', '## Introduction',
+             'Question : cette double lecture améliore-t-elle la reconnaissance de 12 catégories sur des '
+             'participants exclus de l’apprentissage ? Le score de reconstruction des annotations de Claude '
+             '(95,12 %) concerne une autre tâche et ne constitue pas du décodage physiologique.',
+             '', '## Méthodes',
+             'Appariement participant/jour/marqueur/vidéo ; final_emotion_label comme cible, TESTSUBJECT et '
+             'essais signalés exclus. Aucun nom de vidéo, code marqueur, note ou auto-déclaration ne sert '
+             'de prédicteur. Les fenêtres restent dans les 10 secondes de vidéo ; une ligne par essai.',
+             'Référence : ridge utilisant les caractéristiques de Claude, avec standardisation apprise sur '
+             'le train uniquement. Il s’agit d’une adaptation à 12 classes, pas d’une reproduction du '
+             'score binaire historique. Nouvelle EEG : retrait de dérive, rejet des canaux plats/saturés, '
+             'filtre 1–42 Hz bidirectionnel ; spectres par électrode et fenêtres 0–4, 3–7 et 6–10 s. '
+             'La GSR utilise des descripteurs de forme normalisés et aucune conversion tension/conductance '
+             'non documentée. Les statistiques physiologiques sur 10 s restent descriptives.',
+             'Un repos entièrement antérieur au segment vidéo fournit des contrastes quand il existe. '
+             'Sinon, les statistiques d’entraînement sont utilisées. Aucun artefact ultérieur du sujet '
+             'test n’est utilisé comme calibration. L’oculométrie est exclue tant que son alignement '
+             'temporel n’est pas vérifié.',
+             'Six experts ridge équilibrés ; référence Claude non équilibrée, contrôle Claude équilibré et concaténation équilibrée. '
+             'Régularisation {8,64,512} choisie en 3 plis internes par participant sur le macro-F1. '
+             'Température ajustée par log-loss sur les prédictions internes hors pli. Poids de fusion '
+             'exp(6×macro-F1 interne), qualité physique, pénalité de divergence Jensen–Shannon EEG '
+             '{0,2,8}, sélectionnée dans le train uniquement. Calibration évaluée par Brier/log-loss ; '
+             'une température ajustée ne garantit pas des probabilités bien calibrées.',
+             'Évaluation : 4 plis par identifiant participant ; contrôle supplémentaire croisant '
+             '4 groupes participants et 2 groupes vidéos. Toutes les prédictions sont hors pli. '
+             'Macro-F1 sur les 12 classes fixes, rappels, supports, matrice de confusion. Intervalle '
+             'apparié à 95 % par 1000 bootstraps de sujets sur prédictions figées ; il ne représente '
+             'ni un réentraînement bootstrap ni un test nul de toute la chaîne.',
+             '', '## Résultats', '', '| Modèle | Macro-F1 /12 | Accuracy | Classes prédites |',
+             '|---|---:|---:|---:|']
+    lines += [f"| {name} | {m['macro_f1_12']:.4f} | {m['accuracy']:.4f} | {m['classes_predicted']} |"
+              for name, m in metrics.items()]
+    for protocol, result in report['evaluations'].items():
+        lines += ['', f'### Comparaisons : {protocol}']
+        for name, comp in result['comparisons'].items():
+            lo, hi = comp['paired_subject_bootstrap_ci95']
+            lines.append(f"- Proposée − {name} : {comp['delta_macro_f1_12']:+.4f}, IC95 sujets [{lo:+.4f}, {hi:+.4f}].")
+    lines += ['', '## Discussion et limites',
+              'Cette combinaison est une proposition de recherche, pas une invention mondiale établie. '
+              'Alignement EEG, nettoyage et fusion robuste ont des antériorités. Les ablations sans '
+              'pénalité et sans pondération restent publiées même si elles battent la proposition. '
+              'La présence des 12 catégories ne prouve pas leur reconnaissance : vérifier le rappel '
+              'de chaque classe. Les sujets locaux ont déjà servi au développement antérieur ; une '
+              'confirmation indépendante est nécessaire. Les identifiants peuvent désigner une même '
+              'personne dans plusieurs cohortes : sans correspondance fournie par les organisateurs, '
+              'l’indépendance interindividuelle complète ne peut être garantie.',
+              'Le filtrage bidirectionnel et l’usage de la vidéo entière rendent cette branche hors ligne. '
+              'Elle ne démontre ni une performance en streaming ni une correction validée des artefacts. '
+              'Le repos et les artefacts sont absents du dossier local des 23 sujets : la personnalisation '
+              'par repos n’y est donc pas évaluée. Les labels finaux sont dérivés ; la généralisation '
+              'aux auto-déclarations et la robustesse aux corruptions du signal doivent être évaluées séparément.',
+              '', '## Reproduction', '```bash',
+              'OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python process.py --self-test',
+              'OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 HABS_SOURCE=CURATED HABS_E12_SUBSET=dev \\\n  .venv/bin/python process.py --emotion12 --data data --out out/emotion12', '```',
+              'Le contrat HABS reste process(data_dir, out_dir). HABS_EXPERIMENT=emotion12 active '
+              'cette expérience via ce contrat. Les valeurs par défaut conservent H4 ; la plateforme '
+              'ne transmettant pas les variables locales, le choix du profil GPU doit être explicite '
+              'avant une soumission. Aucun job distant n’a été soumis par cette analyse.',
+              '', '## Prochaine confirmation',
+              'Figer la méthode et les comparateurs avant lecture des nouveaux signaux. Utiliser '
+              'HABS_E12_SUBSET=confirmation et la même source ; ne pas comparer CURATED et PREPROCESSED '
+              'sur des jeux différents. Vérifier la couverture des classes, la correspondance des '
+              'personnes entre cohortes et les droits de calibration. Préenregistrer les critères et '
+              'rejouer la chaîne complète sous permutations bloquées adaptées au protocole.',
+              '', '## Antériorités',
+              '- Alignement EEG : https://arxiv.org/abs/1808.05464',
+              '- rASR : https://pmc.ncbi.nlm.nih.gov/articles/PMC6499032/',
+              '- MMQ-Net : https://papers.miccai.org/miccai-2025/0602-Paper0029.html',
+              '- Contrôle des vidéos : https://arxiv.org/abs/2610.28422',
+              '', '## Présentation',
+              'Le PowerPoint et son PDF constituent le support à commenter. L’enregistrement de la '
+              'présentation, demandé par le hackathon, reste à réaliser par l’équipe. Le compte rendu '
+              'ne constitue pas encore une soumission finale validée sur la cohorte de confirmation.',
+              'Dépendances de rendu facultatives : matplotlib pour les PDF/figures ; python-pptx pour '
+              'le PowerPoint éditable. L’analyse NumPy/SciPy fonctionne sans python-pptx.']
+    (out_dir / 'RESEARCH_REPORT.md').write_text('\n'.join(lines), encoding='utf-8')
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_pdf import PdfPages
+        import textwrap
+        fig1, ax = plt.subplots(figsize=(11, 6))
+        labels = list(metrics)
+        ax.barh(labels, [metrics[n]['macro_f1_12'] for n in labels], color=['#197c89' if n == 'stability_fusion' else '#617388' for n in labels])
+        ax.set_xlabel('Macro-F1 (12 classes)'); ax.set_title('Prédictions hors participant — étude exploratoire')
+        fig1.tight_layout(); fig1.savefig(out_dir / 'figure1_models.png', dpi=170)
+        fig2, ax = plt.subplots(figsize=(10, 9))
+        cm = np.asarray(candidate['confusion']); denom = cm.sum(1, keepdims=True)
+        im = ax.imshow(cm / np.maximum(denom, 1), vmin=0, vmax=1, cmap='Blues')
+        ax.set_xticks(range(12), EMOTIONS, rotation=55, ha='right'); ax.set_yticks(range(12), EMOTIONS)
+        ax.set_xlabel('Classe prédite'); ax.set_ylabel('Classe annotée'); ax.set_title('Rappel par classe — fusion proposée')
+        for i in range(12):
+            for j in range(12):
+                ax.text(j, i, str(cm[i, j]), ha='center', va='center', fontsize=7,
+                        color='white' if cm[i, j] / max(1, denom[i, 0]) > .5 else 'black')
+        fig2.colorbar(im, ax=ax); fig2.tight_layout(); fig2.savefig(out_dir / 'figure2_confusion.png', dpi=170)
+        # 4 pages de texte + 2 figures, dans les limites du guide (2–5 pages + figures).
+        results_text = [f"{n} : macro-F1 {m['macro_f1_12']:.4f} ; accuracy {m['accuracy']:.4f}." for n, m in metrics.items()]
+        results_text += [interpretation,
+                        'Le contrôle sujets + vidéos doit être confronté à la référence équilibrée ; '
+                        'un avantage sur la seule référence non équilibrée ne prouve pas un gain dû à la nouvelle méthode.']
+        sections = [('Résumé et question', [p.replace('**', '') for p in lines[2:lines.index('## Méthodes')] if not p.startswith('##')]),
+                    ('Méthodes', lines[lines.index('## Méthodes') + 1:lines.index('## Résultats')]),
+                    ('Résultats', results_text + [f"Différence vs {n} : {c['delta_macro_f1_12']:+.4f}, "
+                      f"IC95 [{c['paired_subject_bootstrap_ci95'][0]:+.4f}, {c['paired_subject_bootstrap_ci95'][1]:+.4f}]."
+                      for n, c in evaluation['comparisons'].items()]),
+                    ('Discussion', lines[lines.index('## Discussion et limites') + 1:lines.index('## Reproduction')] +
+                     ['Antériorités : He & Wu, arXiv:1808.05464 ; Blum et al., 2019, rASR, '
+                      'PMC6499032 ; Xu et al., MICCAI 2025, MMQ-Net ; Xu & Plataniotis, arXiv:2610.28422.'])]
+        def text_page(title, paragraphs, size=(8.27, 11.69), width=100, fontsize=9):
+            fig = plt.figure(figsize=size); fig.text(.07, .95, title, fontsize=16, weight='bold', va='top')
+            text = '\n\n'.join(textwrap.fill(p, width=width) for p in paragraphs if p)
+            fig.text(.07, .90, text, fontsize=fontsize, va='top', linespacing=1.25)
+            return fig
+        with PdfPages(out_dir / 'research_summary.pdf') as pdf:
+            for title, paragraphs in sections:
+                fig = text_page(title, paragraphs); pdf.savefig(fig); plt.close(fig)
+            pdf.savefig(fig1); pdf.savefig(fig2)
+        with PdfPages(out_dir / 'presentation.pdf') as pdf:
+            slides = [('12 émotions à partir des signaux', [lines[4], lines[7], lines[8]]),
+                      ('Ce que l’audit a changé', ['95,12 % : reconstruction des annotations, pas décodage des capteurs.',
+                       'Conversion GSR non confirmée. Normalisation historique transductive. Pas de validation 12 classes complète.',
+                       'Décision : séparer une expérience nouvelle du protocole H4 figé.']),
+                      ('Méthode proposée', ['Deux lectures EEG avant/après nettoyage ; trajectoires temporelles et topographie.',
+                       'Experts EEG, ECG, GSR, respiration ; poids, températures et désaccord réglés dans le train.',
+                       'Contrastes de repos seulement si antérieur. Aucun label test comme entrée.']),
+                      ('Validation et apprentissages', ['4 plis sujets ; contrôle sujets + vidéos inconnus.',
+                       'Macro-F1, 12 rappels, bootstrap sujets. Comparaisons et résultats négatifs conservés.',
+                       'Prochaine étape : confirmation sur nouveaux sujets, puis calibration, artefacts et streaming.'])]
+            for title, paragraphs in slides:
+                fig = text_page(title, paragraphs, (13.33, 7.5), 85, 16); pdf.savefig(fig); plt.close(fig)
+            pdf.savefig(fig1); pdf.savefig(fig2)
+        plt.close(fig1); plt.close(fig2)
+        (out_dir / 'presentation_notes.md').write_text('\n\n'.join(
+            f'## Diapositive {i + 1} — {title}\n' + '\n'.join(paragraphs)
+            for i, (title, paragraphs) in enumerate(slides)) +
+            '\n\n## Figures\nDécrire les ablations, puis les rappels des 12 classes. '
+            'Ne pas présenter le fait de prédire toutes les classes comme une reconnaissance fiable.\n' +
+            interpretation, encoding='utf-8')
+        try:
+            from pptx import Presentation
+            from pptx.util import Inches, Pt
+            from pptx.dml.color import RGBColor
+            deck = Presentation(); deck.slide_width = Inches(13.333); deck.slide_height = Inches(7.5)
+            for title, paragraphs in slides:
+                slide = deck.slides.add_slide(deck.slide_layouts[6])
+                box = slide.shapes.add_textbox(Inches(.6), Inches(.4), Inches(12), Inches(1))
+                box.text_frame.text = title
+                box.text_frame.paragraphs[0].font.size = Pt(32)
+                box.text_frame.paragraphs[0].font.color.rgb = RGBColor.from_string('197C89')
+                body = slide.shapes.add_textbox(Inches(.6), Inches(1.6), Inches(12), Inches(5.4)).text_frame
+                body.word_wrap = True
+                for i, paragraph in enumerate(paragraphs):
+                    p = body.paragraphs[0] if i == 0 else body.add_paragraph()
+                    p.text = paragraph; p.font.size = Pt(22); p.space_after = Pt(24)
+                slide.notes_slide.notes_text_frame.text = '\n\n'.join(paragraphs)
+            for name in ('figure1_models.png', 'figure2_confusion.png'):
+                slide = deck.slides.add_slide(deck.slide_layouts[6])
+                picture = slide.shapes.add_picture(str(out_dir / name), 0, 0, height=Inches(7.1))
+                if picture.width > Inches(12.6):
+                    picture.height = int(picture.height * Inches(12.6) / picture.width)
+                    picture.width = Inches(12.6)
+                picture.left = int((deck.slide_width - picture.width) / 2)
+                picture.top = int((deck.slide_height - picture.height) / 2)
+            deck.save(out_dir / 'presentation.pptx')
+        except ImportError:
+            print('[RENDU] python-pptx absent : présentation PDF disponible, PowerPoint non généré.')
+    except ImportError:
+        (out_dir / 'FIGURES_UNAVAILABLE.txt').write_text('Installer matplotlib pour produire les figures et PDF.')
+
+
+def emotion12_process(data_dir: Path, out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    cache = os.getenv('HABS_E12_FEATURES', '')
+    if cache:
+        path = Path(cache); audit = json.loads(path.with_name('extraction.json').read_text())
+        if audit.get('extraction_version') != 1 or hashlib.sha256(path.read_bytes()).hexdigest() != audit['features_sha256']:
+            raise ValueError('Cache Emotion12 modifié ou version incompatible ; réextraire les signaux.')
+        rows = pd.read_csv(path, sep='\t').to_dict('records')
+    else:
+        rows, audit = e12_collect(data_dir, out_dir)
+    report = {'status': 'EXPLORATORY_NOT_CONFIRMATORY', 'class_order': list(EMOTIONS),
+              'trials': len(rows), 'participants': len({r['participant'] for r in rows}),
+              'extraction': audit, 'evaluations': {}, 'permutation_test': 'NOT_RUN',
+              'code_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+              'numpy_version': np.__version__}
+    for name, joint in [('subjects', False), ('subjects_and_videos', True)]:
+        result, predictions = e12_evaluate(rows, joint=joint)
+        report['evaluations'][name] = result
+        table = pd.DataFrame([{k: r[k] for k in ('participant', 'recording', 'marker', 'video', 'label')} for r in rows])
+        for model, p in predictions.items():
+            table[model] = [EMOTIONS[i] for i in p.argmax(1)]
+        table.to_csv(out_dir / f'predictions_{name}.tsv', sep='\t', index=False)
+        np.savez_compressed(out_dir / f'probabilities_{name}.npz', **predictions, class_order=np.asarray(EMOTIONS))
+        report['seconds'] = time.monotonic() - started
+        (out_dir / 'metrics.json').write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    e12_documents(report, out_dir)
+    print(f'[EMOTION12] Terminé : {out_dir / "RESEARCH_REPORT.md"}', flush=True)
+
+
+def emotion12_self_test() -> None:
+    """Invariants scientifiques : classes, fuite, masques et nettoyage."""
+    rng = np.random.default_rng(21)
+    x = rng.normal(size=(48, 4))
+    y = np.tile([0, 1], 24)
+    scores = e12_fit(x, y, x[:5], 8.0)
+    assert scores.shape == (5, 12) and np.isfinite(scores).all()
+    assert np.allclose(scores.sum(1), 1) and np.all(scores[:, 2:] == 0)
+    m = e12_metrics(np.array([0, 0, 1, 1]), np.array([0, 1, 1, 1]))
+    assert np.isclose(m['balanced_accuracy_present'], .75)
+    assert np.isclose(m['macro_f1_12'], (2 / 3 + .8) / 12)
+    rows = [{'participant': f'P{i // 12}', 'video': f'v{i % 4}', 'label': EMOTIONS[i % 12]}
+            for i in range(72)]
+    for tr, te in e12_splits(rows, joint=True):
+        assert not {rows[i]['participant'] for i in tr} & {rows[i]['participant'] for i in te}
+        assert not {rows[i]['video'] for i in tr} & {rows[i]['video'] for i in te}
+    p = rng.dirichlet(np.ones(12), size=(6, 3))
+    q = np.ones((6, 3)); q[:, 1] = 0
+    prior = np.arange(1, 13, dtype=float); prior /= prior.sum()
+    fused = e12_fuse(p, q, np.ones(3), prior, 2.)
+    changed = p.copy(); changed[:, 1] = rng.dirichlet(np.ones(12), size=6)
+    assert np.allclose(fused, e12_fuse(changed, q, np.ones(3), prior, 2.))
+    assert np.allclose(e12_fuse(p, q * 0, np.ones(3), prior, 2.), prior)
+    fs = 250.; t = np.arange(2500) / fs
+    sig = np.stack([20 * np.sin(2*np.pi*10*t + phase) for phase in [0, .5, 1, 2, 3, 4]])
+    sig[0] += 1000 * np.sin(2*np.pi*1.5*t)
+    cleaned, keep, quality = e12_clean(sig, fs)
+    assert not keep[0] and keep[1:].all() and 0 < quality < 1
+    assert cleaned.shape[0] == 5 and np.max(np.abs(cleaned)) < 100
+    assert e12_clean(np.zeros_like(sig), fs)[2] == 0
+    # Un signal alpha conservé après rejet du canal corrompu.
+    freq, power = welch(cleaned, fs=fs, nperseg=500, axis=1)
+    assert np.all(np.abs(freq[np.argmax(power, axis=1)] - 10.) < 1.)
+    # Classe manquante, features toutes absentes, extrêmes test : train inchangé.
+    missing = e12_fit(np.full((24, 3), np.nan), np.tile([0, 1], 12), np.full((2, 3), np.nan), 8.)
+    assert np.allclose(missing[:, :2], .5) and np.all(missing[:, 2:] == 0)
+    original = e12_fit(x, y, x[:5], 8.)
+    with_outlier = e12_fit(x, y, np.vstack([x[:5], [1e12] * 4]), 8.)
+    assert np.allclose(original, with_outlier[:5])
+    # Identité vidéo invariante au chemin et à la casse.
+    aliased = [dict(r, video=('DIR/' + r['video'].upper()) if i % 2 else r['video'])
+               for i, r in enumerate(rows)]
+    for tr, te in e12_splits(aliased, joint=True):
+        canon = lambda i: aliased[i]['video'].lower().split('/')[-1]
+        assert not {canon(i) for i in tr} & {canon(i) for i in te}
+    # Bout en bout synthétique : les métadonnées/labels test ne doivent pas entrer
+    # dans les modèles. Modifier les labels du premier pli ne change pas ses scores.
+    toy = []
+    for i in range(48):
+        c = i % 12
+        toy.append({'participant': f'S{i // 12}', 'video': f'v{c}', 'label': EMOTIONS[c],
+                    **{f'raw__f{j}': float(c == j) for j in range(12)},
+                    **{f'clean__f{j}': float(c == j) for j in range(12)},
+                    **{f'quality__{m}': float(m in ('raw', 'clean')) for m in E12_EXPERTS}})
+    from contextlib import redirect_stdout
+    import io
+    first_test = e12_splits(toy)[0][1]
+    changed = [dict(r) for r in toy]
+    for i in first_test:
+        changed[i]['label'] = EMOTIONS[(EMOTIONS.index(changed[i]['label']) + 3) % 12]
+    with redirect_stdout(io.StringIO()):
+        _, p1 = e12_evaluate(toy)
+        _, p2 = e12_evaluate(changed)
+    assert np.allclose(p1['stability_fusion'][first_test], p2['stability_fusion'][first_test])
+    assert np.mean(p1['raw'].argmax(1) == np.tile(np.arange(12), 4)) == 1.
+    print('EMOTION12 SELF-TEST OK : 12 classes, plis sujets/vidéos, capteurs absents, nettoyage.')
+
+
+# ---------------------------------------------------------------------------
+# NOESIS expertise globale, étapes 1–2 : structure apprise, inférence U1 exacte.
+# Le catalogue décrit des observations physiques ; I/O sont support/défaite.
+# ---------------------------------------------------------------------------
+
+def nf_hash(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                     allow_nan=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def nf_verify(graph: dict, catalog: dict) -> dict:
+    """Refuser un graphe incompatible AVANT la complétion (NOESIS v6, §5.1)."""
+    if graph.get('schema_version') != 1 or catalog.get('schema_version') != 1:
+        raise ValueError('Version de graphe/catalogue incompatible')
+    semantics = {'operator': 'U1_boolean', 'initial_state': [0, 0],
+                 'premise_policy': 'closed_completion_def23', 'clamps': []}
+    if graph.get('semantics') != semantics or graph.get('class_order') != list(EMOTIONS):
+        raise ValueError('Sémantique ou ordre des classes incompatible')
+    ns = graph['nodes']; ids = [n['id'] for n in ns]
+    if len(ids) != len(set(ids)) or any(not n or n.startswith('completion:') for n in ids):
+        raise ValueError('Identifiants dupliqués ou réservés')
+    kinds = {n['id']: n['kind'] for n in ns}
+    rels = graph['relations']; rid = {r['id'] for r in rels}
+    if len(rid) != len(rels) or rid != {n for n, k in kinds.items() if k == 'relation'}:
+        raise ValueError('Toute relation doit être un nœud distinct réifié')
+    for r in rels:
+        if r['source'] not in kinds or r['target'] not in kinds or r['source'] in rid:
+            raise ValueError('Extrémité absente ou source non entité')
+    premises = set(graph['premises'])
+    if len(premises) != len(graph['premises']) or not premises <= set(ids):
+        raise ValueError('Prémisses invalides')
+    if premises & (rid | {r['target'] for r in rels}):
+        raise ValueError('Prémisses attaquées avant complétion')
+    if premises != set(catalog['predicates']):
+        raise ValueError('Prémisses/catalogue désaccordés')
+    for name, pred in catalog['predicates'].items():
+        if (pred['field'] not in catalog['features'] or pred['op'] not in ('gt', 'lte')
+                or not np.isfinite(pred['value']) or kinds.get(name) != 'observation'):
+            raise ValueError('Prédicat invalide')
+    if set(graph['candidates']) != set(EMOTIONS) or any(
+            kinds.get(n) != 'candidate' for n in graph['candidates'].values()):
+        raise ValueError('Douze candidats distincts requis')
+    if len(set(graph['candidates'].values())) != 12:
+        raise ValueError('Candidats dupliqués')
+    return {'nodes': len(ids), 'relations': len(rels), 'premises': len(premises),
+            'reified': True, 'entity_sources': True, 'classes': 12}
+
+
+def nf_compile(theory: dict, catalog: dict) -> dict:
+    """Compiler AND, soutien par double attaque et exceptions de tout ordre fini.
+
+    Les conflits sont l'ontologie de la tâche mono-étiquette, jamais une loi
+    biologique apprise. Une préférence attaque une relation NON clampée.
+    """
+    nodes, relations = {}, []
+    def node(name, kind):
+        if name in nodes:
+            raise ValueError(f'Identifiant dupliqué : {name}')
+        nodes[name] = {'id': name, 'kind': kind}
+        return name
+    def attack(name, source, target):
+        node(name, 'relation')
+        relations.append({'id': name, 'source': source, 'target': target})
+    for p in sorted(catalog['predicates']):
+        node(p, 'observation')
+    rules = theory.get('rules', []); exceptions = theory.get('exceptions', [])
+    preferences = theory.get('preferences', [])
+    ids = [x['id'] for x in rules + exceptions + preferences]
+    if len(ids) != len(set(ids)) or any(not re.fullmatch(r'[A-Za-z0-9_-]+', i) for i in ids):
+        raise ValueError('IDs de théorie invalides ou dupliqués')
+    by_rule = {r['id']: r for r in rules}
+    by_exception = {r['id']: r for r in exceptions}
+    by_preference = {r['id']: r for r in preferences}
+    def argument(item, kind):
+        arg = node('arg:' + item['id'], kind)
+        conditions = item['conditions']
+        if len(set(conditions)) != len(conditions) or not set(conditions) <= set(catalog['predicates']):
+            raise ValueError('Conditions inconnues ou dupliquées')
+        for j, p in enumerate(conditions):
+            # Un bloqueur PAR CONJOINT : un bloqueur partagé serait un OR.
+            blocker = node(f'block:{item["id"]}:{j}', 'applicability_blocker')
+            attack(f'enable:{item["id"]}:{j}', p, blocker)
+            attack(f'require:{item["id"]}:{j}', blocker, arg)
+        return arg
+    candidates = {}
+    for emotion in EMOTIONS:
+        candidates[emotion] = node('candidate:' + emotion, 'candidate')
+        blocker = node('unsupported:' + emotion, 'decision_blocker')
+        attack('default:' + emotion, blocker, candidates[emotion])
+    for rule in rules:
+        if rule['conclusion'] not in EMOTIONS or not rule['conditions']:
+            raise ValueError('Règle émotionnelle sans condition/conclusion admissible')
+        arg = argument(rule, 'emotion_argument')
+        attack('support:' + rule['id'], arg, 'unsupported:' + rule['conclusion'])
+    for a in rules:
+        for b in rules:
+            if a['conclusion'] != b['conclusion']:
+                attack(f'conflict:{a["id"]}:{b["id"]}', 'arg:' + a['id'], 'arg:' + b['id'])
+    for pref in preferences:
+        winner, loser = pref['winner'], pref['loser']
+        if (winner not in by_rule or loser not in by_rule or
+                by_rule[winner]['conclusion'] == by_rule[loser]['conclusion']):
+            raise ValueError('Préférence sans conflit admissible')
+        arg = argument(pref, 'preference_argument')
+        attack('effect:' + pref['id'], arg, f'conflict:{loser}:{winner}')
+    for exc in exceptions:
+        kind, target = exc['target_kind'], exc['target']
+        if kind == 'rule' and target in by_rule:
+            dst = 'arg:' + target
+        elif kind == 'preference' and target in by_preference:
+            dst = 'effect:' + target
+        elif kind == 'exception' and target in by_exception:
+            dst = 'effect:' + target
+        else:
+            raise ValueError('Cible d’exception inconnue')
+        arg = argument(exc, 'exception_argument')
+        attack('effect:' + exc['id'], arg, dst)
+    graph = {'schema_version': 1, 'status': theory.get('status', 'COMPILED_THEORY'),
+             'semantics': {'operator': 'U1_boolean', 'initial_state': [0, 0],
+                           'premise_policy': 'closed_completion_def23', 'clamps': []},
+             'class_order': list(EMOTIONS), 'nodes': sorted(nodes.values(), key=lambda n: n['id']),
+             'relations': sorted(relations, key=lambda r: r['id']), 'premises': sorted(catalog['predicates']),
+             'candidates': candidates, 'argument_conclusions': {'arg:' + r['id']: r['conclusion'] for r in rules},
+             'theory': theory, 'catalog_sha256': nf_hash(catalog),
+             'ontology': 'mutual_exclusion_of_final_labels_not_emotional_states'}
+    nf_verify(graph, catalog)
+    return graph
+
+
+def nf_asserted(catalog: dict, facts: dict) -> set[str]:
+    asserted = set()
+    for name, pred in catalog['predicates'].items():
+        try:
+            value = float(facts.get(pred['field'], np.nan))
+        except (ValueError, TypeError):
+            continue
+        if np.isfinite(value) and (value > pred['value'] if pred['op'] == 'gt' else value <= pred['value']):
+            asserted.add(name)
+    return asserted
+
+
+def nf_infer(graph: dict, catalog: dict, facts: dict, *, detail: bool = True) -> dict:
+    """Instancier des observations, résoudre depuis ⊥, rendre l'abstention explicite.
+
+    Le chargeur/compilateur vérifie le schéma une fois ; le catalogue est lié au
+    graphe à chaque appel pour éviter la réinterprétation silencieuse des seuils.
+    """
+    if graph['catalog_sha256'] != nf_hash(catalog):
+        raise ValueError('Catalogue différent de celui du graphe')
+    asserted = nf_asserted(catalog, facts)
+    relations = [(r['id'], r['source'], r['target']) for r in graph['relations']]
+    nodes, completed = closed_completion({n['id'] for n in graph['nodes']}, relations,
+                                         graph['premises'], asserted)
+    states, iterations, reached = solve_fixed_point(nodes, completed)
+    if not reached or any(s == (1, 1) for s in states.values()):
+        raise RuntimeError('Violation du point fixe booléen NOESIS')
+    accepted = [c for c in EMOTIONS if states[graph['candidates'][c]] == (1, 0)]
+    undecided = any(states[a] == (0, 0) for a in graph['argument_conclusions'])
+    result = {'decision': accepted[0] if len(accepted) == 1 else 'ABSTAIN',
+              'reason': 'unique_conclusion' if len(accepted) == 1 else
+                        'incompatible_conclusions' if accepted else
+                        'unresolved_conflict' if undecided else 'insufficient_evidence',
+              'accepted_classes': accepted, 'iterations': iterations, 'fixed_point_reached': reached}
+    if detail:
+        result.update(asserted=sorted(asserted), states={n: list(states[n]) for n in sorted(states)},
+                      effective_relations=[r for r, src, _ in completed if states[src][0] and states[r][0]],
+                      accepted_arguments=[a for a in graph['argument_conclusions'] if states[a] == (1, 0)])
+    return result
+
+
+def nf_save(out_dir: Path, graph: dict, catalog: dict, provenance: dict, perception: dict) -> None:
+    """JSON sans code exécutable ; manifeste écrit en dernier, hachages canoniques."""
+    nf_verify(graph, catalog)
+    if graph['catalog_sha256'] != nf_hash(catalog):
+        raise ValueError('Catalogue incompatible')
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files = {'expertise_graph.json': graph, 'concept_catalog.json': catalog,
+             'graph_provenance.json': provenance, 'perception.json': perception}
+    manifest = {'schema_version': 1, 'class_order': list(EMOTIONS),
+                'files': {name: nf_hash(value) for name, value in files.items()}}
+    for name, value in {**files, 'bundle.json': manifest}.items():
+        tmp = out_dir / (name + '.tmp')
+        tmp.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False))
+        tmp.replace(out_dir / name)
+
+
+def nf_load(out_dir: Path) -> dict:
+    manifest = json.loads((out_dir / 'bundle.json').read_text())
+    expected = {'expertise_graph.json', 'concept_catalog.json', 'graph_provenance.json', 'perception.json'}
+    if (manifest.get('schema_version') != 1 or manifest.get('class_order') != list(EMOTIONS)
+            or set(manifest.get('files', {})) != expected):
+        raise ValueError('Manifeste de bundle incompatible')
+    values = {}
+    for name, digest in manifest['files'].items():
+        value = json.loads((out_dir / name).read_text())
+        if nf_hash(value) != digest:
+            raise ValueError(f'Intégrité du bundle : {name}')
+        values[name] = value
+    graph, cat = values['expertise_graph.json'], values['concept_catalog.json']
+    nf_verify(graph, cat)
+    if graph['catalog_sha256'] != nf_hash(cat):
+        raise ValueError('Catalogue incompatible avec le graphe')
+    return {'graph': graph, 'catalog': cat, 'provenance': values['graph_provenance.json'],
+            'perception': values['perception.json'], 'manifest': manifest}
+
+
+NF_RECIPE = {'version': 2, 'rules_per_class': 4, 'beam': 6, 'max_conditions': 2,
+             'min_support': 8, 'min_positive': 3, 'min_subjects': 2,
+             'min_lift': 1.15, 'min_improving_fraction': .6, 'exception_depth': 3,
+             'max_preferences': 128, 'seed': SEED}
+
+
+def nf_trial_id(row: dict) -> str:
+    # Vues appariées : la source CURATED/PREPROCESSED n'est PAS un nouvel essai.
+    return '|'.join(str(row.get(k, '')) for k in ('participant', 'day', 'marker', 'video'))
+
+
+def nf_features(rows: list[dict]) -> list[str]:
+    """Allowlist de définitions physiques ; un préfixe seul n'autorise rien."""
+    eeg = [f'eeg_{b}_{r}' for b in BANDS for r in REGIONS]
+    eeg += [f'eeg_{b}_relative' for b in BANDS] + ['eeg_alpha_asymmetry']
+    allow = {f'raw__{f}' for f in eeg}
+    allow |= {f'clean__w{w}_{f}' for w in range(3) for f in eeg}
+    allow |= {f'ecg__w{w}_{f}' for w in range(3) for f in ('ecg_bpm', 'ecg_rr_variability')}
+    allow |= {f'gsr__w{w}_{f}' for w in range(3) for f in ('level', 'slope', 'spread')}
+    allow |= {f'resp__w{w}_{f}' for w in range(3) for f in ('level', 'spread')}
+    allow |= {f'quality__{m}' for m in E12_EXPERTS}
+    keys = set().union(*(r.keys() for r in rows))
+    for key in keys:
+        if re.fullmatch(r'spatial__(Fp|AF|F|FT|FC|T|C|CP|TP|P|PO|O)(z|[0-9]{1,2})_(delta|theta|alpha|beta|gamma)', key):
+            allow.add(key)
+    allow |= {k.split('__')[0] + '__rest_' + k.split('__', 1)[1]
+              for k in list(allow) if not k.startswith(('raw__', 'quality__'))}
+    return sorted(keys & allow)
+
+
+def nf_catalog(rows: list[dict], features: list[str]) -> dict:
+    predicates = {}
+    for field in features:
+        values = np.array([r.get(field, np.nan) for r in rows], float)
+        values = values[np.isfinite(values)]
+        unique = np.unique(values)
+        if len(unique) < 2:
+            continue
+        thresholds = unique[:-1] if len(unique) <= 4 else np.unique(np.quantile(values, [.25, .5, .75]))
+        for threshold in thresholds:
+            if threshold >= unique[-1]:
+                continue
+            for op in ('gt', 'lte'):
+                pred = {'field': field, 'op': op, 'value': float(threshold)}
+                predicates['obs:' + nf_hash(pred)[:24]] = pred
+    return {'schema_version': 1, 'features': features, 'predicates': predicates,
+            'extractor': 'e12_signal_features_v1', 'identity': 'physical_features_no_latent_index',
+            'missing_policy': 'neither_gt_nor_lte_asserted',
+            'threshold_scope': 'discovery_subjects_only'}
+
+
+def nf_masks(catalog: dict, rows: list[dict]) -> tuple[list[str], np.ndarray]:
+    keys = sorted(catalog['predicates'])
+    values = {f: np.array([r.get(f, np.nan) for r in rows], float) for f in catalog['features']}
+    masks = []
+    for k in keys:
+        p = catalog['predicates'][k]; x = values[p['field']]
+        masks.append(np.isfinite(x) & ((x > p['value']) if p['op'] == 'gt' else (x <= p['value'])))
+    return keys, np.asarray(masks, bool).reshape(len(keys), len(rows))
+
+
+def nf_rule_mask(rule: dict, rows: list[dict], catalog: dict) -> np.ndarray:
+    if not rule['conditions']:
+        return np.ones(len(rows), bool)
+    masks = []
+    for key in rule['conditions']:
+        p = catalog['predicates'][key]
+        x = np.array([r.get(p['field'], np.nan) for r in rows], float)
+        masks.append(np.isfinite(x) & ((x > p['value']) if p['op'] == 'gt' else (x <= p['value'])))
+    return np.logical_and.reduce(masks)
+
+
+def nf_evidence(rows: list[dict], mask: np.ndarray, positive: np.ndarray,
+                *, ids: bool = False) -> dict:
+    """Statistiques descriptives ; stabilité sur sujets, sans IC i.i.d. abusif."""
+    good = mask & positive; bad = mask & ~positive
+    support, count = int(mask.sum()), int(good.sum())
+    people = sorted({r['participant'] for r in rows})
+    precision, baseline, improvements, positive_people = [], [], [], []
+    for p in people:
+        pm = np.array([r['participant'] == p for r in rows])
+        if (mask & pm).any():
+            p1 = float(positive[mask & pm].mean()); p0 = float(positive[pm].mean())
+            precision.append(p1); baseline.append(p0); improvements.append(p1 > p0)
+            if (good & pm).any():
+                positive_people.append(p)
+    sp = float(np.mean(precision)) if precision else 0.
+    base = float(np.mean(baseline)) if baseline else 0.
+    result = {'support': support, 'positive': count, 'negative': support - count,
+              'precision': count / support if support else 0., 'subject_precision': sp,
+              'subject_baseline': base, 'lift': sp / max(base, 1e-12),
+              'subjects': len(precision), 'positive_subjects': len(positive_people),
+              'improving_fraction': float(np.mean(improvements)) if improvements else 0.}
+    if ids:
+        result.update(supporting_trials=[nf_trial_id(r) for r, ok in zip(rows, good) if ok],
+                      counterexamples=[nf_trial_id(r) for r, ok in zip(rows, bad) if ok])
+    return result
+
+
+def nf_pass(evidence: dict, recipe: dict) -> bool:
+    return (evidence['support'] >= recipe['min_support'] and
+            evidence['positive'] >= recipe['min_positive'] and
+            evidence['positive_subjects'] >= recipe['min_subjects'] and
+            evidence['lift'] >= recipe['min_lift'] and
+            evidence['improving_fraction'] >= recipe['min_improving_fraction'])
+
+
+def nf_propose(rows: list[dict], catalog: dict, recipe: dict) -> list[dict]:
+    """Recherche beam de conjonctions ; le classement n'utilise que discovery."""
+    keys, masks = nf_masks(catalog, rows)
+    eligible = [i for i, k in enumerate(keys) if not catalog['predicates'][k]['field'].startswith('quality__')]
+    if not eligible:
+        return []
+    keys = [keys[i] for i in eligible]; masks = masks[eligible]
+    fields = [catalog['predicates'][k]['field'] for k in keys]
+    support = masks.sum(1)
+    proposed = []
+    for emotion in EMOTIONS:
+        y = np.array([r['label'] == emotion for r in rows])
+        if y.sum() < recipe['min_positive']:
+            continue
+        base = float(y.mean())
+        def scores(matrix, lengths):
+            n = matrix.sum(1); hit = matrix[:, y].sum(1)
+            precision = hit / np.maximum(n, 1)
+            score = (precision - base) * np.sqrt(hit) / np.sqrt(lengths)
+            score[(n < recipe['min_support']) | (hit < recipe['min_positive']) |
+                  (precision < base * recipe['min_lift'])] = -np.inf
+            return score
+        initial = scores(masks, 1.)
+        beam = [((int(i),), masks[i], float(initial[i]))
+                for i in np.argsort(-initial, kind='stable')[:recipe['beam']] if np.isfinite(initial[i])]
+        all_candidates = list(beam)
+        for depth in range(2, recipe['max_conditions'] + 1):
+            expanded = {}
+            for combo, mask, _ in beam:
+                options = [i for i in range(len(keys)) if fields[i] not in {fields[j] for j in combo}]
+                if not options:
+                    continue
+                mm = masks[options] & mask
+                sc = scores(mm, depth)
+                for pos in np.argsort(-sc, kind='stable')[:recipe['beam']]:
+                    if np.isfinite(sc[pos]):
+                        new = tuple(sorted((*combo, options[pos])))
+                        expanded[new] = (new, mm[pos], float(sc[pos]))
+            beam = sorted(expanded.values(), key=lambda x: (-x[2], x[0]))[:recipe['beam']]
+            all_candidates.extend(beam)
+        for combo, mask, score in all_candidates:
+            evidence = nf_evidence(rows, mask, y)
+            if nf_pass(evidence, recipe):
+                proposed.append({'conclusion': emotion, 'conditions': [keys[i] for i in combo],
+                                 'discovery_score': score})
+    return proposed
+
+
+def nf_pair_evidence(rules: list[dict], rows: list[dict], catalog: dict) -> list[dict]:
+    """Une cible d'ordre existe uniquement si exactement une conclusion est juste.
+
+    Chaque essai répartit un poids total de 1 entre ses paires admissibles.
+    Les événements où les deux règles sont fausses ne supervisent aucun ordre.
+    """
+    masks = [nf_rule_mask(r, rows, catalog) for r in rules]
+    pairs = []
+    for j, row in enumerate(rows):
+        if row.get('label') not in EMOTIONS:
+            continue
+        active = [r for r, m in zip(rules, masks) if m[j]]
+        wins = [r for r in active if r['conclusion'] == row['label']]
+        loses = [r for r in active if r['conclusion'] != row['label']]
+        n = len(wins) * len(loses)
+        for a in wins:
+            for b in loses:
+                pairs.append({'winner': a['id'], 'loser': b['id'], 'row': j,
+                              'trial_id': nf_trial_id(row), 'participant': row['participant'], 'weight': 1. / n})
+    return pairs
+
+
+def nf_exceptions(rule: dict, discovery: list[dict], validation: list[dict],
+                  catalog: dict, recipe: dict) -> tuple[list, list]:
+    keys, masks = nf_masks(catalog, discovery)
+    domain_d = nf_rule_mask(rule, discovery, catalog)
+    domain_v = nf_rule_mask(rule, validation, catalog)
+    wrong_d = np.array([r['label'] != rule['conclusion'] for r in discovery])
+    wrong_v = np.array([r['label'] != rule['conclusion'] for r in validation])
+    result, provenance = [], []
+    target, kind = rule['id'], 'rule'
+    for depth in range(1, recipe['exception_depth'] + 1):
+        yd, yv = (wrong_d, wrong_v) if depth % 2 else (~wrong_d, ~wrong_v)
+        if not domain_d.any() or not domain_v.any() or not len(keys):
+            break
+        mm = masks & domain_d
+        hit = mm[:, yd].sum(1); total = mm.sum(1)
+        precision = hit / np.maximum(total, 1)
+        base_d, base_v = float(yd[domain_d].mean()), float(yv[domain_v].mean())
+        score = (precision - base_d) * np.sqrt(hit)
+        score[(total < recipe['min_support']) | (hit < recipe['min_positive']) |
+              (precision < max(.75, base_d + .1))] = -np.inf
+        found = None
+        # Sélection sur discovery uniquement ; UN candidat vérifié ensuite.
+        if np.isfinite(score).any():
+            ix = int(np.argmax(score)); p = keys[ix]
+            cond = {'conditions': [p]}
+            vm = nf_rule_mask(cond, validation, catalog) & domain_v
+            ev = nf_evidence(validation, vm, yv, ids=True)
+            if (ev['support'] >= recipe['min_support'] and ev['positive_subjects'] >= recipe['min_subjects']
+                    and ev['precision'] >= max(.75, base_v + .1)):
+                found = (p, mm[ix], vm, ev)
+        if found is None:
+            break
+        p, domain_d, domain_v, ev = found
+        eid = f'x_{rule["id"]}_{depth}'
+        result.append({'id': eid, 'conditions': [p], 'target_kind': kind, 'target': target})
+        provenance.append({'id': eid, 'depth': depth, 'root_rule': rule['id'],
+                           'validation': ev, 'validation_context_baseline': base_v,
+                           'status': 'internal_exploratory_selection_not_causal'})
+        target, kind = eid, 'exception'
+    return result, provenance
+
+
+def nf_preferences(rules: list[dict], discovery: list[dict], validation: list[dict],
+                   catalog: dict, recipe: dict, rotation: int) -> tuple[list, list]:
+    train_pairs = nf_pair_evidence(rules, discovery, catalog)
+    val_pairs = nf_pair_evidence(rules, validation, catalog)
+    counts = {}
+    for item in train_pairs:
+        pair = tuple(sorted((item['winner'], item['loser'])))
+        if pair not in counts:
+            counts[pair] = [0., 0.]
+        counts[pair][int(item['winner'] != pair[0])] += item['weight']
+    result, provenance = [], []
+    for pair, (left, right) in sorted(counts.items()):
+        if left == right:
+            continue
+        winner, loser = pair if left > right else pair[::-1]
+        relevant = [p for p in val_pairs if {p['winner'], p['loser']} == set(pair)]
+        if len(relevant) < recipe['min_support'] or len({p['participant'] for p in relevant}) < recipe['min_subjects']:
+            continue
+        good = sum(p['weight'] for p in relevant if p['winner'] == winner)
+        all_weight = sum(p['weight'] for p in relevant)
+        # Précision pondérée et majorité dans au moins 60 % des sujets touchés.
+        people = sorted({p['participant'] for p in relevant})
+        stable = [sum(p['weight'] * (1 if p['winner'] == winner else -1)
+                      for p in relevant if p['participant'] == person) > 0 for person in people]
+        if good / all_weight < .65 or np.mean(stable) < recipe['min_improving_fraction']:
+            continue
+        pid = f'pref_{rotation}_{winner}_{loser}'
+        # Paire sans contexte : BT à deux items avec lissage, identifiable par différence.
+        bt_probability = (max(left, right) + .5) / (left + right + 1.)
+        result.append({'id': pid, 'winner': winner, 'loser': loser, 'conditions': []})
+        provenance.append({'id': pid, 'discovery_bt_probability': bt_probability,
+                           'validation_weighted_precision': good / all_weight,
+                           'validation_supporting_trials': [p['trial_id'] for p in relevant if p['winner'] == winner],
+                           'validation_counterexamples': [p['trial_id'] for p in relevant if p['winner'] != winner],
+                           'supervision': 'exactly_one_conclusion_correct',
+                           'weighting': 'unit_mass_per_trial_divided_across_pairs',
+                           'kind': 'pairwise_BT_baseline_not_U2_training'})
+    return result[:recipe['max_preferences']], provenance[:recipe['max_preferences']]
+
+
+def nf_learn(rows: list[dict], config: dict | None = None) -> dict:
+    recipe = dict(NF_RECIPE, **(config or {}))
+    if (not rows or any(r.get('label') not in EMOTIONS or
+                       str(r.get('participant', '')).upper().startswith('TEST') for r in rows)):
+        raise ValueError('Entraînement limité aux essais train étiquetés admissibles')
+    ids = [nf_trial_id(r) for r in rows]
+    if len(ids) != len(set(ids)):
+        raise ValueError('Essais dupliqués (vues appariées à fusionner avant apprentissage)')
+    people = sorted({r['participant'] for r in rows})
+    if len(people) < 6:
+        raise ValueError('Au moins six IDs requis pour trois rôles disjoints')
+    if (not 1 <= recipe['max_conditions'] <= 3 or not 0 <= recipe['exception_depth'] <= 3
+            or recipe['rules_per_class'] < 1 or recipe['beam'] < 1):
+        raise ValueError('Budget d’induction invalide')
+    buckets = [set(x) for x in np.array_split(np.random.default_rng(recipe['seed']).permutation(people), 3)]
+    features = nf_features(rows)
+    catalog = {'schema_version': 1, 'features': features, 'predicates': {},
+               'extractor': 'e12_signal_features_v1', 'identity': 'physical_features_no_latent_index',
+               'missing_policy': 'neither_gt_nor_lte_asserted', 'threshold_scope': 'discovery_subjects_only'}
+    candidates, rejected, provenance, contexts = [], [], {}, {}
+    for rotation in range(3):
+        groups = [buckets[(rotation + k) % 3] for k in range(3)]
+        discovery, validation, pref_rows = [[r for r in rows if r['participant'] in group] for group in groups]
+        cat = nf_catalog(discovery, features)
+        catalog['predicates'].update(cat['predicates'])
+        contexts[rotation] = (discovery, validation, pref_rows, cat)
+        for item in nf_propose(discovery, cat, recipe):
+            rule_id = 'r_' + nf_hash([rotation, item['conclusion'], item['conditions']])[:16]
+            rule = {'id': rule_id, 'conclusion': item['conclusion'], 'conditions': item['conditions']}
+            vd = nf_evidence(validation, nf_rule_mask(rule, validation, cat),
+                             np.array([r['label'] == rule['conclusion'] for r in validation]), ids=True)
+            if not nf_pass(vd, recipe):
+                rejected.append({'id': rule_id, 'conclusion': rule['conclusion'],
+                                 'reason': 'held_out_group_support_lift_or_stability',
+                                 'validation': {k: v for k, v in vd.items() if k not in ('supporting_trials', 'counterexamples')}})
+                continue
+            dd = nf_evidence(discovery, nf_rule_mask(rule, discovery, cat),
+                             np.array([r['label'] == rule['conclusion'] for r in discovery]), ids=True)
+            score = (vd['subject_precision'] - vd['subject_baseline']) * np.sqrt(vd['positive']) / np.sqrt(len(rule['conditions']))
+            candidates.append((float(score), rotation, rule))
+            provenance[rule_id] = {'id': rule_id, 'rotation': rotation,
+                                  'discovery_subjects': sorted(groups[0]), 'validation_subjects': sorted(groups[1]),
+                                  'preference_subjects': sorted(groups[2]), 'discovery': dd, 'validation': vd,
+                                  'selection_status': 'internal_exploratory_not_independent_confirmation'}
+    # Fixer les candidats de chaque préférence AVANT la réunion des rotations.
+    # Sinon le classement global dépend aussi des labels du troisième groupe.
+    preference_candidates, preference_provenance, pools = [], [], []
+    for rotation in range(3):
+        local_rules, local_counts, local_seen = [], Counter(), set()
+        for _, rot, rule in sorted(candidates, key=lambda x: (-x[0], x[2]['id'])):
+            signature = (rule['conclusion'], tuple(sorted(rule['conditions'])))
+            if (rot != rotation or local_counts[rule['conclusion']] >= recipe['rules_per_class']
+                    or signature in local_seen):
+                continue
+            local_rules.append(rule); local_counts[rule['conclusion']] += 1; local_seen.add(signature)
+        d, v, pref_rows, cat = contexts[rotation]
+        pr, evidence = nf_preferences(local_rules, d + v, pref_rows, cat, recipe, rotation)
+        preference_candidates.extend(pr); preference_provenance.extend(evidence)
+        pools.append({'rotation': rotation, 'rule_ids': sorted(r['id'] for r in local_rules),
+                      'selection_subjects': sorted({r['participant'] for r in d + v}),
+                      'preference_validation_subjects': sorted({r['participant'] for r in pref_rows}),
+                      'status': 'candidate_pool_fixed_before_preference_validation'})
+    rules, rotations, counts, seen = [], {}, Counter(), set()
+    for score, rotation, rule in sorted(candidates, key=lambda x: (-x[0], x[2]['id'])):
+        signature = (rule['conclusion'], tuple(sorted(rule['conditions'])))
+        if counts[rule['conclusion']] >= recipe['rules_per_class'] or signature in seen:
+            continue
+        rules.append(rule); rotations[rule['id']] = rotation
+        counts[rule['conclusion']] += 1; seen.add(signature)
+    exceptions, xp = [], []
+    for rule in rules:
+        d, v, _, cat = contexts[rotations[rule['id']]]
+        exc, evidence = nf_exceptions(rule, d, v, cat, recipe)
+        exceptions.extend(exc); xp.extend(evidence)
+    kept_rules = {r['id'] for r in rules}
+    preferences = [p for p in preference_candidates if p['winner'] in kept_rules and p['loser'] in kept_rules]
+    kept_preferences = {p['id'] for p in preferences[:recipe['max_preferences']]}
+    pp = [p for p in preference_provenance if p['id'] in kept_preferences]
+    # Le catalogue décisionnel ne contient que les observations effectivement retenues.
+    used = {p for r in rules + exceptions + preferences for p in r['conditions']}
+    catalog['predicates'] = {p: catalog['predicates'][p] for p in sorted(used)}
+    theory = {'status': 'LEARNED_EXPLORATORY_PHYSICAL_CONCEPTS', 'rules': rules,
+              'exceptions': exceptions, 'preferences': preferences[:recipe['max_preferences']]}
+    for rule in rules:
+        provenance[rule['id']]['all_train_descriptive'] = nf_evidence(
+            rows, nf_rule_mask(rule, rows, catalog), np.array([r['label'] == rule['conclusion'] for r in rows]), ids=True)
+    coverage = {'used_trial_ids': ids, 'training_rows': len(rows), 'participants': people,
+                'all_rows_used_in_each_role_once': True,
+                'class_rule_counts': {c: counts[c] for c in EMOTIONS},
+                'classes_without_rules': [c for c in EMOTIONS if not counts[c]],
+                'candidates_rejected': len(rejected), 'budget': recipe,
+                'note': 'Support, lift et stabilité internes ne garantissent pas la justesse externe.'}
+    return {'catalog': catalog, 'theory': theory, 'recipe': recipe, 'coverage': coverage,
+            'provenance': {'rules': [provenance[r['id']] for r in rules], 'exceptions': xp,
+                           'preferences': pp[:recipe['max_preferences']], 'rejected': rejected,
+                           'preference_candidate_pools': pools,
+                           'final_union_status': 'cross_rotation_selection_exploratory_external_scores_required'}}
+
+
+def nf_metrics(y: np.ndarray, pred: np.ndarray) -> dict:
+    """Abstention = colonne 13 de la confusion, jamais une émotion ni un succès."""
+    y, pred = np.asarray(y, int), np.asarray(pred, int)
+    if y.shape != pred.shape or np.any((y < 0) | (y >= 12)) or np.any((pred < -1) | (pred >= 12)):
+        raise ValueError('Cibles/prédictions hors des douze classes')
+    cm = np.zeros((12, 13), int)
+    np.add.at(cm, (y, np.where(pred < 0, 12, pred)), 1)
+    support = cm.sum(1); predicted = cm[:, :12].sum(0); tp = np.diag(cm[:, :12])
+    f1 = np.divide(2 * tp, support + predicted, out=np.zeros(12), where=support + predicted > 0)
+    covered = int((pred >= 0).sum())
+    return {'rows': len(y), 'coverage': covered / max(1, len(y)),
+            'accuracy_all_trials': float(tp.sum() / max(1, len(y))),
+            'selective_accuracy': float(tp.sum() / covered) if covered else None,
+            'macro_f1_12': float(f1.mean()), 'confusion_with_abstention': cm.tolist(),
+            'per_class': {c: {'support': int(support[i]), 'predicted': int(predicted[i]),
+                              'recall': float(tp[i] / support[i]) if support[i] else None,
+                              'f1': float(f1[i])} for i, c in enumerate(EMOTIONS)}}
+
+
+def nf_ridge_fit(rows: list[dict]) -> dict:
+    """Comparateur appris sérialisable ; hyperparamètres choisis dans le train."""
+    features = [f for f in nf_features(rows) if not f.startswith('quality__')]
+    x = feature_matrix(rows, features)
+    y = np.array([EMOTIONS.index(r['label']) for r in rows])
+    people = np.array([r['participant'] for r in rows])
+    _, _, config = e12_tuned_model(x, y, people, x[:1])
+    median = np.array([np.median(x[np.isfinite(x[:, j]), j]) if np.isfinite(x[:, j]).any() else 0.
+                       for j in range(len(features))])
+    imputed = np.where(np.isfinite(x), x, median)
+    mean = imputed.mean(0); sd = imputed.std(0); sd[sd <= 1e-8] = 1.
+    z = np.column_stack([np.ones(len(x)), np.clip((imputed - mean) / sd, -5, 5)])
+    counts = np.bincount(y, minlength=12)
+    weights = 1. / np.maximum(counts[y], 1); weights /= weights.mean()
+    gram = z.T @ (z * weights[:, None]) + np.diag([0.] + [config['alpha']] * len(features))
+    beta = np.linalg.solve(gram, z.T @ (np.eye(12)[y] * weights[:, None]))
+    return {'kind': 'balanced_ridge_physical_features', 'features': features,
+            'median': median.tolist(), 'mean': mean.tolist(), 'sd': sd.tolist(), 'beta': beta.tolist(),
+            'counts': counts.tolist(), 'class_order': list(EMOTIONS), **config,
+            'normalization_scope': 'training_subjects_only'}
+
+
+def nf_ridge_predict(model: dict, rows: list[dict]) -> np.ndarray:
+    x = feature_matrix(rows, model['features'])
+    x = np.where(np.isfinite(x), x, np.array(model['median']))
+    z = np.column_stack([np.ones(len(x)), np.clip((x - model['mean']) / model['sd'], -5, 5)])
+    logits = z @ np.array(model['beta']); logits[:, np.array(model['counts']) == 0] = -np.inf
+    logits -= logits.max(1, keepdims=True)
+    p = np.exp(logits); p /= p.sum(1, keepdims=True)
+    return e12_temperature(p, model['temperature'])
+
+
+def nf_predict_fold(learned: dict, ridge: dict, rows: list[dict], *, traces: bool = False) -> dict:
+    theory, cat = learned['theory'], learned['catalog']
+    variants = {'full': theory, 'without_exceptions': dict(theory, exceptions=[]),
+                'rules_only': dict(theory, exceptions=[], preferences=[])}
+    decisions, exported, graphs = {}, [], {}
+    # Deux variantes identiques réutilisent leurs résultats, sans changer la sémantique.
+    computed = {}
+    for name, variant in variants.items():
+        key = nf_hash(variant)
+        graph = nf_compile(variant, cat); graphs[name] = graph
+        if key not in computed:
+            tt = [nf_infer(graph, cat, r, detail=traces and name == 'full') for r in rows]
+            computed[key] = [t['decision'] for t in tt]
+            if traces and name == 'full':
+                exported = tt
+        decisions[name] = computed[key]
+    return {'decisions': decisions, 'ridge_probability': nf_ridge_predict(ridge, rows),
+            'traces': exported, 'graphs': graphs}
+
+
+def nf_fit_fold(train: list[dict], test: list[dict], config: dict | None = None,
+                *, traces: bool = False) -> dict:
+    if {r['participant'] for r in train} & {r['participant'] for r in test}:
+        raise ValueError('Fuite de sujet entre entraînement et évaluation')
+    learned = nf_learn(train, config); ridge = nf_ridge_fit(train)
+    return {'learned': learned, 'ridge': ridge,
+            'predictions': nf_predict_fold(learned, ridge, test, traces=traces)}
+
+
+def nf_file_hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def nf_extractor_hash() -> str:
+    """Lier le cache au code et aux paramètres effectifs de son extraction."""
+    import inspect
+    from importlib.metadata import version
+    functions = [e12_collect, e12_clean, e12_signal_features, eeg_features, electrode_region,
+                 physiological_features, featurize_window, sensor_layout, read_window,
+                 read_physio, session_events, normal_day, index_labels, target_label]
+    definitions = {f.__name__: inspect.getsource(f) for f in functions}
+    config = {'BANDS': BANDS, 'REGIONS': REGIONS, 'EEG_FEATURES': EEG_FEATURES, 'ALL_FEATURES': ALL_FEATURES,
+              'PHYSIO_FEATURES': PHYSIO_FEATURES, 'EXTRA_PHYSIO': EXTRA_PHYSIO,
+              'E12_EXPERTS': E12_EXPERTS, 'EMOTIONS': EMOTIONS,
+              'QUALITY_FEATURES': QUALITY_FEATURES, 'TO_UV': TO_UV,
+              'CHANNEL_SCREEN': CHANNEL_SCREEN, 'FRONTAL_PAIRS': FRONTAL_PAIRS,
+              'numpy': np.__version__, 'pandas': pd.__version__,
+              'scipy': version('scipy'), 'pyedflib': version('pyedflib')}
+    return nf_hash({'functions': definitions, 'config': config})
+
+
+def nf_source_manifest(data_dir: Path, source: str) -> dict:
+    if source not in ('CURATED', 'PREPROCESSED'):
+        raise ValueError('Source invalide')
+    paths = sorted(p for p in (data_dir / source).glob('P*/*')
+                   if p.is_file() and p.suffix in ('.bdf', '.record_map', '.json'))
+    return {str(p.relative_to(data_dir)): nf_file_hash(p) for p in paths}
+
+
+def nf_extract_features(data_dir: Path, out_dir: Path) -> Path:
+    """Extraction sans plafond local, avec empreintes avant/après lecture."""
+    global MAX_PARTICIPANTS, MAX_TRIALS
+    source = os.getenv('HABS_SOURCE', 'PREPROCESSED' if (data_dir / 'PREPROCESSED').is_dir() else 'CURATED').upper()
+    previous = MAX_PARTICIPANTS, MAX_TRIALS, os.environ.get('HABS_E12_SUBSET')
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print('[NOESIS] Empreintes des fichiers bruts avant extraction.', flush=True)
+    before = nf_source_manifest(data_dir, source)
+    if not before:
+        raise ValueError('Aucun fichier source à extraire')
+    try:
+        MAX_PARTICIPANTS, MAX_TRIALS = 0, 2**31 - 1
+        os.environ['HABS_E12_SUBSET'] = 'all'
+        _, audit = e12_collect(data_dir, out_dir)
+    finally:
+        MAX_PARTICIPANTS, MAX_TRIALS = previous[:2]
+        if previous[2] is None:
+            os.environ.pop('HABS_E12_SUBSET', None)
+        else:
+            os.environ['HABS_E12_SUBSET'] = previous[2]
+    if before != nf_source_manifest(data_dir, source):
+        raise ValueError('Sources modifiées pendant l’extraction : cache non vérifié')
+    audit.update(raw_source_manifest=before, extractor_sha256=nf_extractor_hash())
+    (out_dir / 'extraction.json').write_text(json.dumps(audit, indent=2, allow_nan=False))
+    return out_dir / 'features.tsv'
+
+
+def nf_read_features(path: Path, data_dir: Path) -> tuple[list[dict], dict]:
+    """Vérifier hash/version ET appariement aux labels actuels avant tout fit."""
+    sidecar = path.parent / 'extraction.json'
+    if not sidecar.is_file():
+        raise ValueError('Le cache doit être accompagné de extraction.json')
+    audit = json.loads(sidecar.read_text())
+    label_path = next((data_dir / n for n in ('labels_train.csv', 'labels.csv') if (data_dir / n).is_file()), None)
+    if label_path is None:
+        raise ValueError('Annotations train nécessaires à la vérification du cache')
+    if (audit.get('extraction_version') != 1 or audit.get('features_sha256') != hashlib.sha256(path.read_bytes()).hexdigest()
+            or audit.get('labels_sha256') != hashlib.sha256(label_path.read_bytes()).hexdigest()):
+        raise ValueError('Cache périmé : version, données ou annotations incompatibles')
+    source_integrity = 'UNVERIFIED_LEGACY_SNAPSHOT'
+    if audit.get('raw_source_manifest'):
+        if audit.get('extractor_sha256') != nf_extractor_hash():
+            raise ValueError('Cache produit par un autre extracteur ou une autre configuration')
+        for name, digest in audit['raw_source_manifest'].items():
+            source_path = (data_dir / name).resolve()
+            if (not source_path.is_relative_to(data_dir.resolve()) or not source_path.is_file()
+                    or nf_file_hash(source_path) != digest):
+                raise ValueError(f'Fichier source absent ou modifié : {name}')
+        source_integrity = 'SHA256_VERIFIED'
+    frame = pd.read_csv(path, sep='\t', dtype={'participant': str, 'day': str})
+    required = {'participant', 'day', 'marker', 'video', 'label', 'recording'}
+    if not required <= set(frame):
+        raise ValueError('Colonnes de provenance absentes du cache')
+    labels = pd.read_csv(label_path, low_memory=False)
+    expected, duplicates = {}, set()
+    for row in labels.to_dict('records'):
+        label = str(row.get('final_emotion_label', '')).strip().lower()
+        if label not in EMOTIONS or pd.isna(row.get('start_marker')):
+            continue
+        key = (str(row['participant_id']).strip(), normal_day(row['day']),
+               int(float(row['start_marker'])), str(row['video']).strip().lower().split('/')[-1])
+        if key in expected:
+            duplicates.add(key)
+        expected[key] = label
+    rows = frame.to_dict('records')
+    for r in rows:
+        r['day'] = normal_day(r['day']); r['video'] = str(r['video']).strip().lower().split('/')[-1]
+        marker = float(r['marker'])
+        if not np.isfinite(marker) or marker != int(marker):
+            raise ValueError('Marqueur non entier dans le cache')
+        r['marker'] = int(marker)
+        key = (r['participant'], r['day'], r['marker'], r['video'])
+        if key in duplicates or expected.get(key) != r['label'] or r['label'] not in EMOTIONS:
+            raise ValueError(f'Essai ambigu ou annotation incompatible : {key}')
+    if len({nf_trial_id(r) for r in rows}) != len(rows):
+        raise ValueError('Essais dupliqués dans le cache')
+    return rows, {'feature_hash_verified': True, 'features_sha256': audit['features_sha256'],
+                  'labels_sha256': audit['labels_sha256'], 'source_extraction': audit,
+                  'labelled_train_keys': len(expected) - len(duplicates),
+                  'available_feature_rows': len(rows), 'cache_path': str(path.resolve()),
+                  'excluded_by_upstream_extractor': 'flagged_outliers, ambiguous keys, unavailable recordings; see source_extraction',
+                  'raw_source_integrity': source_integrity,
+                  'extractor_identity_integrity': source_integrity,
+                  'cache_scope': 'labelled emotion-video windows only; not all continuous signals'}
+
+
+def nf_inventory(data_dir: Path, rows: list[dict], audit: dict) -> dict:
+    recordings, counts, subjects = [], Counter(), set()
+    for source in ('CURATED', 'PREPROCESSED'):
+        for path in sorted(data_dir.glob(f'{source}/P*/*.record_map')):
+            info = json.loads(path.read_text()); streams = []
+            for group in info.get('stream_map', {}).values():
+                for name, spec in group.items():
+                    corr = spec.get('correction', {})
+                    if name.lower() in ('bdf annotations', 'edf annotations'):
+                        continue
+                    streams.append({'name': name, 'record_type': corr.get('RecordType'),
+                                    'onset_seconds': corr.get('OnsetSeconds'),
+                                    'sampling_frequency_declared': corr.get('SamplingFrequency')})
+            present = path.with_suffix('.bdf').is_file()
+            task = path.name.split('_task-')[-1].split('_')[0]
+            counts[f'{source}/{task}/bdf_present'] += int(present)
+            subjects.add(path.parent.name)
+            recordings.append({'map': str(path.relative_to(data_dir)), 'bdf_present': present,
+                               'streams': streams, 'scope': 'sidecar_inventory_not_alignment_validation'})
+    return {'status': 'PARTIAL_CORPUS_PHYSICAL_CONCEPTS_STAGE', 'available_recordings': recordings,
+            'recording_counts': dict(counts), 'participants_on_disk': sorted(subjects),
+            'used_participants': sorted({r['participant'] for r in rows}), 'used_trials': len(rows),
+            'class_counts': dict(Counter(r['label'] for r in rows)), 'cache_audit': audit,
+            'used': ['EEG raw/clean/spatial', 'ECG', 'GSR', 'respiration', 'available preceding-rest contrasts'],
+            'not_implemented_in_this_stage': ['ocular alignment and features', 'unlabelled continuous pretraining',
+                                            'artefact-task supervision', 'multitask neural encoders', 'paired source-view pretraining'],
+            'identity_limit': 'splits use participant IDs; cross-cohort person equivalence unavailable',
+            'all_available_cache_rows_used_for_final_fit': True,
+            'all_raw_corpus_used': False}
+
+
+def nf_evaluate(rows: list[dict], out_dir: Path, joint: bool = False) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    y = np.array([EMOTIONS.index(r['label']) for r in rows])
+    models = ('ridge', 'full', 'without_exceptions', 'rules_only')
+    pred = {name: np.full(len(rows), -1, int) for name in models}
+    equal = {name: np.full(len(rows), -1, int) for name in models if name != 'ridge'}
+    folds, fold_ids, confidence = [], np.full(len(rows), -1, int), np.zeros(len(rows))
+    with (out_dir / 'reasoning.jsonl').open('w') as reasoning:
+        for fold, (tr, te) in enumerate(e12_splits(rows, joint=joint)):
+            train, test = [[rows[i] for i in idx] for idx in (tr, te)]
+            start = time.monotonic()
+            result = nf_fit_fold(train, test, traces=True)
+            fit, ridge, outputs = result['learned'], result['ridge'], result['predictions']
+            probability = outputs['ridge_probability']; pred['ridge'][te] = probability.argmax(1)
+            confidence[te] = probability.max(1); fold_ids[te] = fold
+            fold_dir = out_dir / 'checkpoints' / f'fold_{fold}'
+            nf_save(fold_dir, outputs['graphs']['full'], fit['catalog'], fit['provenance'],
+                    {'kind': 'fixed_physical_features_with_separate_ridge', 'ridge': ridge, 'recipe': fit['recipe']})
+            for name, values in outputs['decisions'].items():
+                pred[name][te] = [EMOTIONS.index(v) if v in EMOTIONS else -1 for v in values]
+                k = int((pred[name][te] >= 0).sum())
+                chosen = np.argsort(-probability.max(1), kind='stable')[:k]
+                equal[name][te[chosen]] = pred['ridge'][te[chosen]]
+            for index, trace in zip(te, outputs['traces']):
+                reasoning.write(json.dumps({'trial_id': nf_trial_id(rows[index]), 'fold': fold,
+                                            'graph_path': str(fold_dir.relative_to(out_dir) / 'expertise_graph.json'),
+                                            **trace}, separators=(',', ':')) + '\n')
+            info = {'fold': fold, 'train_subjects': sorted({r['participant'] for r in train}),
+                    'test_subjects': sorted({r['participant'] for r in test}),
+                    'train_videos': sorted({r['video'] for r in train}),
+                    'test_videos': sorted({r['video'] for r in test}),
+                    'train_trials': len(tr), 'test_trials': len(te),
+                    'rules': len(fit['theory']['rules']), 'exceptions': len(fit['theory']['exceptions']),
+                    'preferences': len(fit['theory']['preferences']), 'seconds': time.monotonic() - start}
+            folds.append(info)
+            print(f'[NOESIS] {"subjects+videos" if joint else "subjects"} fold {fold + 1}: '
+                  f'{len(tr)} train / {len(te)} test, {info["rules"]} règles, {info["seconds"]:.1f}s', flush=True)
+    if np.any(fold_ids < 0):
+        raise RuntimeError('Évaluation incomplète')
+    metrics = {name: nf_metrics(y, p) for name, p in pred.items()}
+    for name, p in equal.items():
+        metrics[name]['ridge_at_equal_coverage_per_fold'] = nf_metrics(y, p)
+    # Bootstrap apparié des IDs, non des fenêtres. Exploratatoire après développement.
+    people = sorted({r['participant'] for r in rows})
+    indices = [np.array([i for i, r in enumerate(rows) if r['participant'] == p]) for p in people]
+    rng = np.random.default_rng(SEED)
+    deltas = []
+    for _ in range(1000):
+        ix = np.concatenate([indices[j] for j in rng.integers(0, len(indices), len(indices))])
+        deltas.append(nf_metrics(y[ix], pred['full'][ix])['macro_f1_12'] - nf_metrics(y[ix], pred['ridge'][ix])['macro_f1_12'])
+    table = []
+    for i, row in enumerate(rows):
+        table.append({'trial_id': nf_trial_id(row), 'participant': row['participant'], 'fold': int(fold_ids[i]),
+                      'label': row['label'], 'ridge_confidence': float(confidence[i]),
+                      **{name: EMOTIONS[p[i]] if p[i] >= 0 else 'ABSTAIN' for name, p in pred.items()}})
+    pd.DataFrame(table).to_csv(out_dir / 'predictions.tsv', sep='\t', index=False)
+    report = {'status': 'EXPLORATORY_OUTER_HELD_OUT_IDS', 'protocol': 'subjects_and_videos' if joint else 'subjects',
+              'metrics': metrics, 'folds': folds, 'class_order': list(EMOTIONS),
+              'primary': {'metric': 'macro_f1_12_all_trials_abstentions_are_misses',
+                          'delta_full_minus_ridge': metrics['full']['macro_f1_12'] - metrics['ridge']['macro_f1_12'],
+                          'paired_subject_bootstrap_95ci': np.quantile(deltas, [.025, .975]).tolist(), 'replicates': 1000},
+              'permutations': 'NOT_RUN', 'independent_confirmation': 'NOT_RUN',
+              'neural_baseline': 'NOT_IMPLEMENTED', 'quality_signal_corruptions': 'NOT_RUN'}
+    (out_dir / 'evaluation.json').write_text(json.dumps(report, indent=2, allow_nan=False))
+    return report
+
+
+def nf_visualize(out_dir: Path, graph: dict, catalog: dict) -> None:
+    """GraphML d'incidence et lecteur HTML autonome, sans CDN ni serveur."""
+    import xml.etree.ElementTree as ET
+    ns = 'http://graphml.graphdrawing.org/xmlns'
+    ET.register_namespace('', ns)
+    root = ET.Element(f'{{{ns}}}graphml')
+    ET.SubElement(root, f'{{{ns}}}key', {'id': 'kind', 'for': 'node', 'attr.name': 'kind', 'attr.type': 'string'})
+    gg = ET.SubElement(root, f'{{{ns}}}graph', {'id': 'NOESIS_incidence_not_Dung_flattening', 'edgedefault': 'directed'})
+    for n in graph['nodes']:
+        node = ET.SubElement(gg, f'{{{ns}}}node', {'id': n['id']})
+        ET.SubElement(node, f'{{{ns}}}data', {'key': 'kind'}).text = n['kind']
+    for j, r in enumerate(graph['relations']):
+        ET.SubElement(gg, f'{{{ns}}}edge', {'id': f'e{2*j}', 'source': r['source'], 'target': r['id']})
+        ET.SubElement(gg, f'{{{ns}}}edge', {'id': f'e{2*j+1}', 'source': r['id'], 'target': r['target']})
+    ET.ElementTree(root).write(out_dir / 'graph.graphml', encoding='utf-8', xml_declaration=True)
+    data = json.dumps({'graph': graph, 'catalog': catalog}, ensure_ascii=False).replace('<', '\\u003c')
+    html = '''<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>NOESIS — expertise apprise</title><style>
+body{font:16px system-ui;margin:0;background:#101827;color:#e5edf7}main{max-width:1300px;margin:auto;padding:24px}
+h1{font-size:26px}p{line-height:1.5;color:#bacbde}input,select,button{font:inherit;padding:9px;border-radius:5px;margin:4px;background:#23364f;color:white;border:1px solid #50647f}
+section{display:grid;grid-template-columns:2fr 1fr;gap:20px}canvas{background:#17243a;width:100%;height:600px;border-radius:12px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:600px;overflow:auto}li{margin:8px}a{color:#8ce7dc}@media(max-width:800px){section{display:block}}
+</style><main><h1>NOESIS — graphe global appris</h1>
+<p>Chaque relation est un nœud réifié. Le graphe rassemble les règles retenues ; ses états de support et de défaite sont calculés pour chaque nouvel essai. Les associations observées ne sont pas des lois physiologiques.</p>
+<p id="summary"></p><label>Classe <select id="class"></select></label><label>Rechercher <input id="search" placeholder="règle, capteur, identifiant"></label><button id="reset">Vue des 12 classes</button>
+<label><input type="checkbox" id="conflicts">Afficher les conflits interclasses</label>
+<p id="count"></p><section><canvas id="canvas" width="1000" height="700" aria-label="Graphe des arguments et attaques"></canvas><div><h2>Détails</h2><pre id="details">Sélectionner une classe ou un nœud.</pre></div></section>
+<h2>Règles retenues</h2><ul id="rules"></ul><p>Le JSON et le GraphML contiennent tous les nœuds, y compris ceux masqués dans cette vue. Le GraphML représente l'incidence source → relation → cible ; ce n'est pas une réduction à des attaques de premier ordre.</p></main>
+<script id="data" type="application/json">__DATA__</script><script>
+const {graph:g,catalog:c}=JSON.parse(document.getElementById('data').textContent), $=id=>document.getElementById(id);
+const nodes=new Map(g.nodes.map(n=>[n.id,n])), links=g.relations.flatMap(r=>[[r.source,r.id],[r.id,r.target]]);
+let view=[],points=[]; const canvas=$('canvas'), ctx=canvas.getContext('2d');
+$('summary').textContent=`${g.nodes.length} nœuds, ${g.relations.length} relations, ${g.theory.rules.length} règles, ${g.theory.exceptions.length} exceptions, ${g.theory.preferences.length} préférences.`;
+for(const emotion of g.class_order){const o=document.createElement('option');o.textContent=emotion;o.value=emotion;$('class').append(o)}
+const describe=id=>{const rule=[...g.theory.rules,...g.theory.exceptions,...g.theory.preferences].find(r=>'arg:'+r.id===id);return {node:nodes.get(id),observation:c.predicates[id],rule:rule?{...rule,definitions:rule.conditions.map(p=>c.predicates[p])}:undefined,incoming:g.relations.filter(r=>r.target===id),outgoing:g.relations.filter(r=>r.source===id)}};
+function draw(ids){view=[...ids].map(id=>nodes.get(id)).filter(Boolean);const total=view.length;view=view.slice(0,200);$('count').textContent=`${view.length} nœuds affichés (${total} dans la sélection ; ${g.nodes.length} dans le graphe complet).`;
+ctx.clearRect(0,0,1000,700);points=view.map((n,i)=>({...n,x:500+400*Math.cos(i*2*Math.PI/view.length),y:350+280*Math.sin(i*2*Math.PI/view.length)}));const pos=new Map(points.map(n=>[n.id,n]));
+ctx.strokeStyle='#526982';for(const [a,b] of links){if(pos.has(a)&&pos.has(b)){const p=pos.get(a),q=pos.get(b),angle=Math.atan2(q.y-p.y,q.x-p.x);ctx.beginPath();ctx.moveTo(p.x,p.y);ctx.lineTo(q.x,q.y);ctx.lineTo(q.x-7*Math.cos(angle-.4),q.y-7*Math.sin(angle-.4));ctx.moveTo(q.x,q.y);ctx.lineTo(q.x-7*Math.cos(angle+.4),q.y-7*Math.sin(angle+.4));ctx.stroke();}}
+for(const n of points){ctx.fillStyle=n.kind==='relation'?'#e5a85f':n.kind==='candidate'?'#6fe2cb':n.kind==='observation'?'#bfa0ef':'#70b6ef';ctx.beginPath();ctx.arc(n.x,n.y,n.kind==='relation'?3:7,0,2*Math.PI);ctx.fill();if(view.length<55){ctx.font='11px system-ui';const label=c.predicates[n.id]?.field||g.argument_conclusions[n.id]||n.id;ctx.fillText(label.slice(0,32),n.x+9,n.y+3)}}}
+function focus(emotion){const own=new Set(g.theory.rules.filter(r=>r.conclusion===emotion).map(r=>'arg:'+r.id)),ids=new Set(['candidate:'+emotion,'unsupported:'+emotion,...own]);const allowed=g.relations.filter(r=>!r.id.startsWith('conflict:')||($('conflicts').checked&&(own.has(r.source)||own.has(r.target))));let changed=true;while(changed){const targets=new Set(ids);changed=false;for(const r of allowed)if(targets.has(r.target)){for(const id of [r.id,r.source])if(!ids.has(id)){ids.add(id);changed=true}}}draw(ids);$('details').textContent=JSON.stringify({class:emotion,rules:g.theory.rules.filter(r=>r.conclusion===emotion).map(r=>({...r,definitions:r.conditions.map(p=>c.predicates[p])}))},null,2)}
+function list(){const query=$('search').value.toLowerCase();$('rules').replaceChildren();for(const r of g.theory.rules){const desc=r.conditions.map(p=>{const v=c.predicates[p];return `${v.field} ${v.op} ${v.value.toPrecision(5)}`}).join(' ET ');if(!(`${r.id} ${r.conclusion} ${desc}`.toLowerCase().includes(query)))continue;const li=document.createElement('li'),b=document.createElement('button');b.textContent=`${r.conclusion} : ${desc}`;b.onclick=()=>{focus(r.conclusion);$('details').textContent=JSON.stringify(describe('arg:'+r.id),null,2)};li.append(b);$('rules').append(li)}}
+canvas.onclick=e=>{const box=canvas.getBoundingClientRect(),x=(e.clientX-box.left)*1000/box.width,y=(e.clientY-box.top)*700/box.height;const n=points.find(n=>(n.x-x)**2+(n.y-y)**2<200);if(n)$('details').textContent=JSON.stringify(describe(n.id),null,2)};
+$('class').onchange=()=>focus($('class').value);$('conflicts').onchange=()=>focus($('class').value);$('search').oninput=list;$('reset').onclick=()=>draw(new Set(g.class_order.map(c=>'candidate:'+c)));list();focus(g.class_order[0]);
+</script></html>'''.replace('__DATA__', data)
+    (out_dir / 'graph_view.html').write_text(html)
+
+
+def noesis_full_process(data_dir: Path, out_dir: Path, feature_path: Path | None = None) -> None:
+    """Première réalisation : structure physique. Les étapes neuronales restent distinctes."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    feature_path = feature_path or (Path(os.environ['HABS_NOESIS_FEATURES']) if os.getenv('HABS_NOESIS_FEATURES') else None)
+    if feature_path is None:
+        feature_path = nf_extract_features(data_dir, out_dir / 'extraction')
+    rows, audit = nf_read_features(feature_path, data_dir)
+    inventory = nf_inventory(data_dir, rows, audit)
+    (out_dir / 'training_coverage.json').write_text(json.dumps(inventory, indent=2, allow_nan=False))
+    manifest = {'status': 'RUNNING', 'profile': 'NOESIS_FULL_PHYSICAL_STAGE_1_2',
+                'recipe': NF_RECIPE, 'source_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                'feature_sha256': audit['features_sha256'], 'label_sha256': audit['labels_sha256'],
+                'data': str(data_dir.resolve()), 'rows': len(rows), 'classes': list(EMOTIONS),
+                'primary_protocol': 'held_out_participant_ID', 'secondary_protocol': 'held_out_ID_and_video',
+                'versions': {'numpy': np.__version__, 'pandas': pd.__version__},
+                'scope': 'all eligible cached trials; not all raw modalities or unlabelled time'}
+    (out_dir / 'run_manifest.json').write_text(json.dumps(manifest, indent=2))
+    evaluations = {name: nf_evaluate(rows, out_dir / name, joint) for name, joint in
+                   [('subjects', False), ('subjects_and_videos', True)]}
+    learned = nf_learn(rows); ridge = nf_ridge_fit(rows)
+    graph = nf_compile(learned['theory'], learned['catalog'])
+    nf_save(out_dir, graph, learned['catalog'], learned['provenance'],
+            {'kind': 'fixed_physical_features_with_separate_ridge', 'ridge': ridge,
+             'recipe': learned['recipe'], 'neural_encoder_status': 'NOT_IMPLEMENTED_IN_STAGE_1_2'})
+    (out_dir / 'graph_coverage.json').write_text(json.dumps(learned['coverage'], indent=2))
+    (out_dir / 'evaluation.json').write_text(json.dumps(evaluations, indent=2, allow_nan=False))
+    nf_visualize(out_dir, graph, learned['catalog'])
+    # Cette trace du train prouve le trajet d'inférence seulement, pas sa performance.
+    example_facts = {f: float(rows[0][f]) for f in learned['catalog']['features']
+                     if f in rows[0] and np.isfinite(rows[0][f])}
+    (out_dir / 'example_facts.json').write_text(json.dumps(example_facts, indent=2))
+    (out_dir / 'example_trace.json').write_text(json.dumps(nf_infer(graph, learned['catalog'], example_facts), indent=2))
+    manifest.update(status='COMPLETE_PHYSICAL_STAGE_1_2', graph_verified=nf_verify(graph, learned['catalog']))
+    (out_dir / 'run_manifest.json').write_text(json.dumps(manifest, indent=2))
+    primary = evaluations['subjects']; m = primary['metrics']
+    report = ['# NOESIS : première expertise apprise', '',
+              f'{len(rows)} essais, {len(inventory["used_participants"])} IDs ; graphe final réajusté sur tous ces essais.',
+              f'{len(graph["nodes"])} nœuds, {len(graph["relations"])} relations réifiées, '
+              f'{len(learned["theory"]["rules"])} règles, {len(learned["theory"]["exceptions"])} exceptions, '
+              f'{len(learned["theory"]["preferences"])} préférences.', '',
+              'Le noyau reprend U1 et la complétion close de NOESIS v6 (§3–5). '
+              'L’induction de structure est une extension expérimentale ; le papier ne la valide pas.', '',
+              '| Modèle hors sujet | Macro-F1 / 12 | Couverture | Précision si décision |',
+              '|---|---:|---:|---:|']
+    for name, scores in m.items():
+        precision = scores['selective_accuracy']
+        report.append(f'| {name} | {scores["macro_f1_12"]:.4f} | {scores["coverage"]:.3f} | '
+                      + (f'{precision:.3f}' if precision is not None else 'aucune décision') + ' |')
+    report.extend(['', f'Différence graphe − ridge : {primary["primary"]["delta_full_minus_ridge"]:.4f} ; '
+                   f'IC bootstrap IDs : {primary["primary"]["paired_subject_bootstrap_95ci"]}.',
+                   'Comparateurs ridge à couverture égale et rappels par classe : evaluation.json.', '',
+                   'Classes sans règle retenue : ' + ', '.join(learned['coverage']['classes_without_rules']) + '.', '',
+                   '## Utilisation', '', '```bash',
+                   f'OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python process.py --noesis-full --data {data_dir} --out {out_dir} --noesis-features {feature_path}',
+                   f'.venv/bin/python process.py --noesis-infer {out_dir} --facts {out_dir}/example_facts.json --out {out_dir}/inference', '```', '',
+                   'Ouvrir graph_view.html pour explorer les règles. JSON = graphe complet ; GraphML = incidence réifiée. '
+                   'Les bundles de chaque pli et reasoning.jsonl permettent de rejouer chaque décision hors pli.', '',
+                   '## Périmètre réel', '',
+                   'Cette réalisation couvre le compilateur, l’induction de règles physiques, des exceptions récursives '
+                   'et des préférences par paire (baseline Bradley–Terry), la provenance, l’inférence et la validation par groupes. '
+                   'Elle ne réalise pas encore les encodeurs neuronaux, le préentraînement sur les portions non annotées, '
+                   'l’alignement oculaire ni l’usage complet de la tâche artefact. Le corpus absent n’a pas été utilisé.', '',
+                   'Fenêtres du cache Emotion12 : exclusions amont (dont flagged_outliers), fenêtres de 10 s, '
+                   'une vue source. Toutes les données brutes ne sont pas couvertes. Voir training_coverage.json.',
+                   f'Intégrité des sources et de l’extracteur : {audit["raw_source_integrity"]}. '
+                   'SHA256_VERIFIED signifie BDF/sidecars/code et configuration vérifiés ; UNVERIFIED_LEGACY_SNAPSHOT '
+                   'signifie ancien cache dont seuls les octets TSV et les labels sont vérifiables.', '',
+                   'Les statistiques de sélection interne ne sont pas une confirmation indépendante. '
+                   'Les scores externes sont exploratoires, par ID (identité inter-cohortes inconnue). '
+                   'Permutations, confirmation indépendante et pannes contrôlées : non exécutées. '
+                   'La présence de 12 candidats n’établit pas la reconnaissance fiable des 12 émotions.'])
+    (out_dir / 'README.md').write_text('\n'.join(report) + '\n')
+    print(f'[NOESIS] Graphe global et évaluation écrits dans {out_dir}.', flush=True)
+
+
+def noesis_full_self_test() -> None:
+    """Contrats de l'expertise globale, indépendants des performances humaines."""
+    assert callable(globals().get('nf_compile')), 'Compilateur global NOESIS absent'
+    import tempfile
+    import subprocess
+    import sys
+    cat = {'schema_version': 1, 'features': ['ecg__x', 'gsr__x', 'quality__raw'],
+           'predicates': {k: {'field': f, 'op': 'gt', 'value': t}
+                          for k, f, t in [('p', 'ecg__x', 0), ('q', 'gsr__x', 0),
+                                          ('bad', 'quality__raw', 1),
+                                          ('repair', 'quality__raw', 2),
+                                          ('challenge', 'quality__raw', 3)]}}
+    theory = {'rules': [{'id': 'a', 'conclusion': 'fear', 'conditions': ['p', 'q']},
+                        {'id': 'b', 'conclusion': 'curiosity', 'conditions': ['p']}],
+              'preferences': [{'id': 'prefer', 'winner': 'a', 'loser': 'b', 'conditions': ['q']}],
+              'exceptions': [{'id': 'bad', 'target_kind': 'rule', 'target': 'a', 'conditions': ['bad']},
+                             {'id': 'repair', 'target_kind': 'exception', 'target': 'bad', 'conditions': ['repair']},
+                             {'id': 'challenge', 'target_kind': 'exception', 'target': 'repair', 'conditions': ['challenge']}]}
+    graph = nf_compile(theory, cat)
+    for x, g, quality, expected in [(1, 1, 0, 'fear'), (1, 1, 2, 'curiosity'),
+                                    (1, 1, 3, 'fear'), (1, 1, 4, 'curiosity'),
+                                    (1, float('nan'), 0, 'curiosity'),
+                                    (float('nan'), 1, 0, 'ABSTAIN')]:
+        trace = nf_infer(graph, cat, {'ecg__x': x, 'gsr__x': g, 'quality__raw': quality})
+        assert trace['decision'] == expected, (x, g, quality, trace['decision'])
+        assert trace['fixed_point_reached'] and not any(s == [1, 1] for s in trace['states'].values())
+    plain = nf_compile(dict(theory, preferences=[], exceptions=[]), cat)
+    trace = nf_infer(plain, cat, {'ecg__x': 1, 'gsr__x': 1})
+    assert trace['decision'] == 'ABSTAIN' and trace['reason'] == 'unresolved_conflict'
+    assert len(graph['candidates']) == 12
+    # Pas d'interprétation de NaN en « <= seuil » et pas de BOTH par initialisation.
+    assert not nf_asserted(cat, {'ecg__x': float('nan'), 'gsr__x': float('nan')})
+    invalid = json.loads(json.dumps(graph))
+    invalid['relations'][0]['source'] = invalid['relations'][0]['id']
+    try:
+        nf_verify(invalid, cat)
+        raise AssertionError('source relation acceptée')
+    except ValueError:
+        pass
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        nf_save(root, graph, cat, {'rules': []}, {'kind': 'fixed_signal_features_v1'})
+        loaded = nf_load(root)
+        facts = {'ecg__x': 1., 'gsr__x': 1., 'quality__raw': 2.}
+        expected = nf_infer(loaded['graph'], loaded['catalog'], facts)
+        code = ('import json,sys; from pathlib import Path; import process as p; '
+                'b=p.nf_load(Path(sys.argv[1])); '
+                'print(json.dumps(p.nf_infer(b["graph"],b["catalog"],json.loads(sys.argv[2]))))')
+        actual = json.loads(subprocess.check_output([sys.executable, '-c', code, tmp, json.dumps(facts)], text=True))
+        assert actual == expected
+        broken = json.loads((root / 'concept_catalog.json').read_text())
+        broken['predicates']['p']['value'] = 100
+        (root / 'concept_catalog.json').write_text(json.dumps(broken))
+        try:
+            nf_load(root)
+            raise AssertionError('bundle corrompu accepté')
+        except ValueError:
+            pass
+    print('NOESIS FULL SELF-TEST OK : conjonctions, inconnues, récursion, export et intégrité.')
+
+
+def noesis_learning_self_test() -> None:
+    assert callable(globals().get('nf_learn')), 'Induction globale absente'
+    toy = []
+    # Signal à deux classes + un contre-exemple par sujet ; noms de features réels.
+    for s in range(12):
+        for j in range(24):
+            high = j >= 12
+            toy.append({'participant': f'S{s:02}', 'recording': f'S{s:02}_day-1',
+                        'day': '1', 'marker': j, 'video': f'v{j}',
+                        'label': 'fear' if high != (j == 23) else 'curiosity',
+                        'ecg__w2_ecg_bpm': 100. if high else 60.,
+                        'quality__ecg': 1., 'rating_valence': float(high),
+                        'final_emotion_label': int(high), 'raw__rating_arousal': int(high)})
+    learned = nf_learn(toy, {'rules_per_class': 2, 'beam': 3, 'max_conditions': 2})
+    assert 'preference_candidate_pools' in learned['provenance'], 'Candidats de préférence indépendants non enregistrés'
+    groups = np.array_split(np.random.default_rng(SEED).permutation(sorted({r['participant'] for r in toy})), 3)
+    held = set(groups[2])
+    flipped = [dict(r, label='joy') if r['participant'] in held else dict(r) for r in toy]
+    changed = nf_learn(flipped, {'rules_per_class': 2, 'beam': 3, 'max_conditions': 2})
+    before_pool = learned['provenance']['preference_candidate_pools'][0]
+    after_pool = changed['provenance']['preference_candidate_pools'][0]
+    assert before_pool['rule_ids'] == after_pool['rule_ids'] and before_pool['rule_ids']
+    cat, theory = learned['catalog'], learned['theory']
+    assert theory['rules'] and not {'rating_valence', 'final_emotion_label', 'raw__rating_arousal'} & set(cat['features'])
+    g = nf_compile(theory, cat)
+    assert nf_infer(g, cat, {'ecg__w2_ecg_bpm': 100.})['decision'] == 'fear'
+    assert nf_infer(g, cat, {'ecg__w2_ecg_bpm': 60.})['decision'] == 'curiosity'
+    assert set(learned['coverage']['used_trial_ids']) == {nf_trial_id(r) for r in toy}
+    records = learned['provenance']['rules']
+    assert any(r['validation']['counterexamples'] for r in records)
+    for r in records:
+        assert not set(r['discovery_subjects']) & set(r['validation_subjects'])
+        assert not set(r['preference_subjects']) & (set(r['discovery_subjects']) | set(r['validation_subjects']))
+        assert r['validation']['supporting_trials']
+    # Tous les deux faux : aucune cible de préférence n'est inventée.
+    a = {'id': 'a', 'conclusion': 'fear', 'conditions': []}
+    b = {'id': 'b', 'conclusion': 'anger', 'conditions': []}
+    pair = nf_pair_evidence([a, b], [{'label': 'joy', 'participant': 's', 'recording': 's', 'marker': 1, 'video': 'v'}], {'predicates': {}})
+    assert pair == []
+    rejected = toy + [dict(toy[0], participant='TESTSUBJECT')]
+    try:
+        nf_learn(rejected)
+        raise AssertionError('TESTSUBJECT utilisé')
+    except ValueError:
+        pass
+    print('NOESIS LEARNING SELF-TEST OK : signal, provenance, groupes, annotations et préférences.')
+
+
+def noesis_pipeline_self_test() -> None:
+    assert callable(globals().get('nf_metrics')), 'Évaluation avec abstention absente'
+    result = nf_metrics(np.array([0, 0, 1, 1]), np.array([0, -1, 1, -1]))
+    assert result['coverage'] == .5 and result['selective_accuracy'] == 1.
+    assert np.isclose(result['macro_f1_12'], (2 / 3 + 2 / 3) / 12)
+    assert result['confusion_with_abstention'][0][-1] == 1
+    empty = nf_metrics(np.array([0, 1]), np.array([-1, -1]))
+    assert empty['macro_f1_12'] == 0 and empty['selective_accuracy'] is None
+    toy = []
+    for s in range(9):
+        for j in range(16):
+            toy.append({'participant': f'S{s}', 'day': '1', 'recording': f'S{s}_day-1',
+                        'marker': j, 'video': f'v{j}', 'label': 'fear' if j >= 8 else 'joy',
+                        'ecg__w2_ecg_bpm': 100. if j >= 8 else 60.})
+    first = e12_splits(toy)[0]
+    train, test = [[toy[i] for i in idx] for idx in first]
+    config = {'beam': 2, 'rules_per_class': 1, 'max_conditions': 1,
+              'min_subjects': 1, 'min_support': 4}
+    fitted = nf_fit_fold(train, test, config)
+    changed = [dict(r, label='anger', video='forbidden_metadata') for r in test]
+    again = nf_predict_fold(fitted['learned'], fitted['ridge'], changed)
+    assert again['decisions'] == fitted['predictions']['decisions']
+    assert np.allclose(again['ridge_probability'], fitted['predictions']['ridge_probability'])
+    assert all(p in ('fear', 'joy') for p in fitted['predictions']['decisions']['full'])
+    # La sérialisation du comparateur conserve sa normalisation et ses poids.
+    model = json.loads(json.dumps(fitted['ridge'], allow_nan=False))
+    assert np.allclose(nf_ridge_predict(model, test), fitted['predictions']['ridge_probability'])
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp); path = root / 'features.tsv'
+        pd.DataFrame(toy).to_csv(path, sep='\t', index=False)
+        (root / 'labels_train.csv').write_text('participant_id,day,video,start_marker,final_emotion_label\n'
+                                               + '\n'.join(f"{r['participant']},1,{r['video']},{r['marker']},{r['label']}" for r in toy))
+        manifest = {'extraction_version': 1, 'features_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+                    'labels_sha256': hashlib.sha256((root / 'labels_train.csv').read_bytes()).hexdigest()}
+        (root / 'extraction.json').write_text(json.dumps(manifest))
+        read, audit = nf_read_features(path, root)
+        assert len(read) == len(toy) and audit['feature_hash_verified']
+        assert audit.get('raw_source_integrity') == 'UNVERIFIED_LEGACY_SNAPSHOT'
+        assert callable(globals().get('nf_source_manifest')), 'Provenance source vérifiable absente'
+        rawdir = root / 'CURATED' / 'P001'; rawdir.mkdir(parents=True)
+        source = rawdir / 'P001_day-1_task-emotion-video_multimodal.bdf'
+        source.write_bytes(b'raw-signal-snapshot')
+        manifest['raw_source_manifest'] = nf_source_manifest(root, 'CURATED')
+        manifest['extractor_sha256'] = nf_extractor_hash()
+        (root / 'extraction.json').write_text(json.dumps(manifest))
+        _, verified = nf_read_features(path, root)
+        assert verified['raw_source_integrity'] == 'SHA256_VERIFIED'
+        source.write_bytes(b'raw-signal-modified')
+        try:
+            nf_read_features(path, root)
+            raise AssertionError('brut modifié accepté')
+        except ValueError:
+            pass
+        source.write_bytes(b'raw-signal-snapshot')
+        path.write_text(path.read_text() + '\n')
+        try:
+            nf_read_features(path, root)
+            raise AssertionError('cache périmé accepté')
+        except ValueError:
+            pass
+    print('NOESIS PIPELINE SELF-TEST OK : abstention, labels test, modèle sérialisé, cache vérifié.')
+
+
 def self_test() -> None:
     fs = 250.0
     times = np.arange(int(fs * 6)) / fs
@@ -3418,10 +5247,33 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="HABS Neuro-AI mono-fichier")
     parser.add_argument("--self-test", action="store_true",
                         help="Tests numériques sans données HABS")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--emotion12', action='store_true', help='Expérience exploratoire indépendante sur les 12 émotions')
+    modes.add_argument('--noesis-full', action='store_true', help='Apprendre et exporter le graphe global, étape concepts physiques')
+    modes.add_argument('--noesis-infer', type=Path, help='Recharger un bundle NOESIS et inférer depuis des faits JSON')
+    parser.add_argument('--noesis-features', type=Path, help='Cache Emotion12 vérifié avec son extraction.json')
+    parser.add_argument('--facts', type=Path, help='Observations JSON pour --noesis-infer')
     parser.add_argument("--data", type=Path, default=Path("sample"))
     parser.add_argument("--out", type=Path, default=Path("out"))
     arguments = parser.parse_args()
     if arguments.self_test:
         self_test()
+        emotion12_self_test()
+        noesis_full_self_test()
+        noesis_learning_self_test()
+        noesis_pipeline_self_test()
     else:
-        process(arguments.data, arguments.out)
+        if arguments.noesis_infer:
+            if arguments.facts is None:
+                parser.error('--noesis-infer exige --facts')
+            bundle = nf_load(arguments.noesis_infer)
+            decision = nf_infer(bundle['graph'], bundle['catalog'], json.loads(arguments.facts.read_text()))
+            arguments.out.mkdir(parents=True, exist_ok=True)
+            (arguments.out / 'decision.json').write_text(json.dumps(decision, indent=2))
+            print(decision['decision'], decision['reason'])
+        elif arguments.noesis_full:
+            noesis_full_process(arguments.data, arguments.out, arguments.noesis_features)
+        elif arguments.emotion12:
+            emotion12_process(arguments.data, arguments.out)
+        else:
+            process(arguments.data, arguments.out)
