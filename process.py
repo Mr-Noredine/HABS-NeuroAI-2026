@@ -83,9 +83,7 @@ WINDOW_SECONDS = 6.0
 DEV_PARTICIPANTS = ("P001", "P002", "P004", "P005", "P006", "P007", "P008", "P009", "P011",
                     "P013", "P014", "P016", "P017", "P018", "P020", "P024", "P026", "P027",
                     "P028", "P036", "P038", "P040", "P043")
-# TEMPORAIRE (étape N5) : job GPU sur le jeu de dev pour vérifier et chronométrer le
-# réseau ; remis à "confirmation" avant le job de confirmation unique (N7).
-SUBSET = os.getenv("HABS_SUBSET", "dev").strip().lower()
+SUBSET = os.getenv("HABS_SUBSET", "confirmation").strip().lower()
 if SUBSET not in ("confirmation", "dev", "all"):
     raise ValueError(f"HABS_SUBSET inconnu : {SUBSET!r} (confirmation, dev ou all)")
 # 0 = aucune limite sur le nombre de participants lus.
@@ -3085,11 +3083,14 @@ NEURAL_TARGETS = ("valence", "arousal")
 # (alignement, classement) faisait moins bien qu'EEGNet seul et s'arrêtait dès
 # la 1re époque -> perception MODULAIRE : EEGNet publié pour l'EEG, petit réseau
 # physiologique séparé (FC, GSR, respiration, pupille) ; NOESIS les combine.
+# FIGÉ pour la confirmation (N6, après le job dev 4c1ce2) : la pupille, même
+# réalignée et normalisée par vidéo, dégradait le réseau physio en dev (arousal
+# 0,467 contre 0,541 sans) -> retirée du modèle principal, gardée en ablation.
 NEURAL_SPECS = {
     "eegnet": {"arch": "eegnet", "rank": False, "align": False, "pupil": False},
-    "physio_net": {"arch": "physio", "rank": False, "align": False, "pupil": True},
+    "physio_net": {"arch": "physio", "rank": False, "align": False, "pupil": False},
     "shallow": {"arch": "shallow", "rank": False, "align": False, "pupil": False},
-    "abl_physio_no_pupil": {"arch": "physio", "rank": False, "align": False, "pupil": False},
+    "abl_physio_pupil": {"arch": "physio", "rank": False, "align": False, "pupil": True},
     "abl_eegnet_align_rank": {"arch": "eegnet", "rank": True, "align": True, "pupil": False},
 }
 # Comparateur riemannien (Barachant 2013 ; recentrage par sujet, Zanini 2018) :
