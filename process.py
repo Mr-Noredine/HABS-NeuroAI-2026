@@ -809,6 +809,12 @@ def _featurize_recording(job: tuple) -> tuple[list[dict], float]:
         with pyedflib.EdfReader(str(bdf)) as reader:
             layout = sensor_layout(bdf, reader)
             duration = float(reader.getFileDuration())
+            gaze = None
+            if NEURAL:
+                try:
+                    gaze = gaze_layout(bdf, reader, layout)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    print(f"  [OCULOMÉTRIE ignorée] {bdf.name}: {exc}")
             for event, onset, info in matches:
                 w = choose_window(onset, float(event.get("duration_s") or 0), duration)
                 if w is None:
@@ -822,7 +828,7 @@ def _featurize_recording(job: tuple) -> tuple[list[dict], float]:
                                  "video": event.get("media_file"), **info, **feat})
                     if NEURAL:      # étape N : signaux bruts de l'essai, retirés avant les tables
                         rows[-1]["_tensor"] = neural_tensors(
-                            reader, layout, onset, float(event.get("duration_s") or 0), duration)
+                            reader, layout, onset, float(event.get("duration_s") or 0), duration, gaze)
                 except (ValueError, OSError) as exc:
                     print(f"  [SKIP essai] {bdf.name}: {exc}")
     except (OSError, ValueError, FileNotFoundError) as exc:
@@ -3075,20 +3081,29 @@ DE_BANDS = ((1, 4), (4, 8), (8, 13), (13, 30), (30, 45))
 NEURAL_TARGETS = ("valence", "arousal")
 # Ordre = priorité sous l'échéance : la méthode proposée d'abord, puis les
 # comparateurs publiés, puis les ablations.
+# v2 (après le job GPU de dev a610bf, 2026-11-09) : le réseau joint EEG+physio
+# (alignement, classement) faisait moins bien qu'EEGNet seul et s'arrêtait dès
+# la 1re époque -> perception MODULAIRE : EEGNet publié pour l'EEG, petit réseau
+# physiologique séparé (FC, GSR, respiration, pupille) ; NOESIS les combine.
 NEURAL_SPECS = {
-    "noesis_net": {"arch": "eegnet", "physio": True, "rank": True, "align": True},
-    "eegnet": {"arch": "eegnet", "physio": False, "rank": False, "align": False},
-    "shallow": {"arch": "shallow", "physio": False, "rank": False, "align": False},
-    "abl_no_align": {"arch": "eegnet", "physio": True, "rank": True, "align": False},
-    "abl_no_rank": {"arch": "eegnet", "physio": True, "rank": False, "align": True},
+    "eegnet": {"arch": "eegnet", "rank": False, "align": False, "pupil": False},
+    "physio_net": {"arch": "physio", "rank": False, "align": False, "pupil": True},
+    "shallow": {"arch": "shallow", "rank": False, "align": False, "pupil": False},
+    "abl_physio_no_pupil": {"arch": "physio", "rank": False, "align": False, "pupil": False},
+    "abl_eegnet_align_rank": {"arch": "eegnet", "rank": True, "align": True, "pupil": False},
 }
+# Comparateur riemannien (Barachant 2013 ; recentrage par sujet, Zanini 2018) :
+# covariances par bande sur 32 électrodes du 10-20 (Cz = référence -> FCz).
+RIEMANN_CHANNELS = ("Fp1", "Fp2", "AF3", "AF4", "F7", "F3", "Fz", "F4", "F8", "FC5", "FC1", "FCz",
+                    "FC2", "FC6", "T7", "C3", "C4", "T8", "CP5", "CP1", "CP2", "CP6", "P7", "P3",
+                    "Pz", "P4", "P8", "PO3", "PO4", "POz", "O1", "O2")
+RIEMANN_BANDS = ((4, 8), (8, 13), (13, 30), (30, 45))
 # HABS_NEURAL_MODELS=a,b : sous-ensemble (tests locaux) ; défaut = tous.
 _only = [m.strip() for m in os.getenv("HABS_NEURAL_MODELS", "").split(",") if m.strip()]
 if _only:
     NEURAL_SPECS = {k: v for k, v in NEURAL_SPECS.items() if k in _only}
 # Arguments arbitrés par NOESIS et capteurs dont ils dépendent (sape).
-NOESIS_ARGS = {"net_joint": ("eeg",), "net_eeg": ("eeg",), "net_phys": ("physio",),
-               "ridge": ("eeg",), "expert": ("gsr",)}
+NOESIS_ARGS = {"eegnet": ("eeg",), "physio_net": ("physio",), "ridge": ("eeg",), "expert": ("gsr",)}
 
 
 def gsr_microsiemens(values: np.ndarray, unit: str) -> np.ndarray | None:
@@ -3135,10 +3150,67 @@ def physio_series(raw: dict) -> np.ndarray:
     return out
 
 
+# Oculométrie (Pupil Labs) : la fréquence EFFECTIVE (139-196 Hz selon la session)
+# diffère des 200 Hz de l'en-tête BDF. Réalignement repris de
+# starting_notebooks/bdf_loader.py : les échantillons stockés (après le
+# remplissage initial) s'étalent linéairement de OnsetSeconds à la fin.
+def gaze_layout(bdf: Path, reader, layout: dict) -> dict | None:
+    info = json.loads(bdf.with_suffix(".record_map").read_text(encoding="utf-8"))
+    for stream in info.get("stream_map", {}).values():
+        for spec in stream.values():
+            corr = spec.get("correction", {}) if isinstance(spec, dict) else {}
+            if str(corr.get("RecordType", "")).lower() != "oculometry":
+                continue
+            idx = (list(range(int(spec["channel_ranges"][0]), int(spec["channel_ranges"][1]) + 1))
+                   if "channel_ranges" in spec else [int(i) for i in spec.get("channel_indices", [])])
+            names = [str(c.get("name", "")).lower() for c in corr.get("Channels", [])]
+            pupils = [i for i, n in zip(idx, names) if n.startswith("pupildiameter")]
+            rate = float(corr.get("EffectiveSamplingFrequency") or corr.get("SamplingFrequency") or 0)
+            onset = float(corr.get("OnsetSeconds") or 0.0)
+            master = layout["eeg"][0]
+            sfreq, n_master = master[2], int(reader.getNSamples()[master[0]])
+            native = round(n_master * rate / sfreq)
+            filler, onset_idx = round(onset * rate), round(onset * sfreq)
+            if not pupils or not 0 < rate < sfreq or not filler < native - 1:
+                return None
+            return {"pupils": pupils, "sfreq": sfreq, "n_master": n_master, "native": native,
+                    "filler": filler, "onset_idx": onset_idx,
+                    "stored": int(min(reader.getNSamples()[i] for i in pupils))}
+    return None
+
+
+# Diamètre pupillaire moyen (gauche/droite) à 4 Hz ; clignements (<= 0) retirés
+# puis interpolés ; None si moins de la moitié des intervalles sont valides.
+def pupil_series(reader, g: dict, start_s: float, seconds: float) -> np.ndarray | None:
+    n = PHYSIO_FS * NEURAL_SECONDS
+    scale = (g["native"] - g["filler"] - 1) / (g["n_master"] - 1 - g["onset_idx"])
+    j0 = max(g["filler"], int(np.floor(g["filler"] + (start_s * g["sfreq"] - g["onset_idx"]) * scale)))
+    j1 = min(g["stored"], int(np.ceil(g["filler"] + ((start_s + seconds) * g["sfreq"] - g["onset_idx"]) * scale)) + 1)
+    if j1 - j0 < 10:
+        return None
+    vals = np.vstack([reader.readSignal(i, j0, j1 - j0) for i in g["pupils"]]).astype(float)
+    vals[~(vals > 0)] = np.nan
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        d = np.nanmean(vals, axis=0)
+    t = (g["onset_idx"] + (np.arange(j0, j1) - g["filler"]) / scale) / g["sfreq"] - start_s
+    b = np.floor(t * PHYSIO_FS).astype(int)
+    ok = (b >= 0) & (b < n) & np.isfinite(d)
+    out = np.full(n, np.nan)
+    if ok.any():
+        sums = np.bincount(b[ok], weights=d[ok], minlength=n)
+        counts = np.bincount(b[ok], minlength=n)
+        out = np.where(counts > 0, sums / np.maximum(counts, 1), np.nan)
+    good = np.isfinite(out)
+    if good.sum() < n / 2:
+        return None
+    return np.interp(np.arange(n), np.flatnonzero(good), out[good]).astype(np.float32)
+
+
 # Signaux d'un essai pour le réseau : EEG 0,5-45 Hz rééchantillonné à 128 Hz
 # sur toute la vidéo (float16), physiologie à 4 Hz. Aucun label lu.
 def neural_tensors(reader, layout: dict, onset: float, event_duration: float,
-                   recording_duration: float) -> dict | None:
+                   recording_duration: float, gaze: dict | None = None) -> dict | None:
     seconds = min(float(NEURAL_SECONDS), event_duration, recording_duration - onset - .03)
     if seconds < 6:
         return None
@@ -3148,9 +3220,12 @@ def neural_tensors(reader, layout: dict, onset: float, event_duration: float,
     eeg = resample_poly(eeg, NEURAL_FS, int(round(fs)), axis=1)
     out = np.zeros((eeg.shape[0], NEURAL_FS * NEURAL_SECONDS), np.float32)
     m = min(out.shape[1], eeg.shape[1])
-    out[:, :m] = eeg[:, :m]
-    return {"names": tuple(raw["eeg_names"]), "eeg": out.astype(np.float16),
-            "physio": physio_series(raw)}
+    # ±5 mV : au-delà, artefact certain ; garde la plage float16 (65 504) sûre.
+    out[:, :m] = np.clip(np.nan_to_num(eeg[:, :m], nan=0.0, posinf=0.0, neginf=0.0), -5000, 5000)
+    pupil = pupil_series(reader, gaze, onset, seconds) if gaze else None
+    physio = np.vstack([physio_series(raw), pupil[None] if pupil is not None else
+                        np.full((1, PHYSIO_FS * NEURAL_SECONDS), np.nan, np.float32)])
+    return {"names": tuple(raw["eeg_names"]), "eeg": out.astype(np.float16), "physio": physio}
 
 
 def neural_arrays(tensors: list) -> tuple[list[int], list[str], np.ndarray, np.ndarray]:
@@ -3212,6 +3287,53 @@ def de_features(eeg: np.ndarray) -> np.ndarray:
     return out
 
 
+# Espace tangent riemannien : covariance de bande (filtre FFT) régularisée,
+# recentrée par la covariance moyenne DU SUJET (sans label), log matriciel,
+# triangle supérieur (hors diagonale x √2).
+def riemann_features(eeg: np.ndarray, names: list[str], people: np.ndarray) -> np.ndarray:
+    chans = [names.index(c) for c in RIEMANN_CHANNELS if c in names]
+    if len(chans) < 8:                  # montage inconnu : 32 premiers canaux
+        chans = list(range(min(32, len(names))))
+    c, t = len(chans), eeg.shape[2]
+    iu = np.triu_indices(c)
+    coef = np.where(iu[0] == iu[1], 1.0, np.sqrt(2)).astype(np.float32)
+    freqs = np.fft.rfftfreq(t, 1 / NEURAL_FS)
+    out = np.zeros((len(eeg), len(RIEMANN_BANDS) * len(iu[0])), np.float32)
+    for b, (lo, hi) in enumerate(RIEMANN_BANDS):
+        covs = np.zeros((len(eeg), c, c), np.float32)
+        for a in range(0, len(eeg), 256):
+            spec = np.fft.rfft(eeg[a:a + 256][:, chans].astype(np.float32), axis=2)
+            spec[:, :, (freqs < lo) | (freqs >= hi)] = 0
+            x = np.fft.irfft(spec, n=t, axis=2)
+            covs[a:a + 256] = np.einsum("nct,ndt->ncd", x, x) / t
+        tr = np.trace(covs, axis1=1, axis2=2)[:, None, None]
+        covs += np.eye(c, dtype=np.float32) * (1e-3 * tr / c + 1e-9)
+        for p in sorted(set(people)):
+            ix = np.flatnonzero(people == p)
+            w, v = np.linalg.eigh(covs[ix].mean(axis=0).astype(np.float64))
+            r = (v / np.sqrt(np.maximum(w, 1e-12))) @ v.T
+            w2, v2 = np.linalg.eigh(r @ covs[ix].astype(np.float64) @ r)
+            logm = (v2 * np.log(np.maximum(w2, 1e-12))[:, None, :]) @ np.transpose(v2, (0, 2, 1))
+            out[ix, b * len(iu[0]):(b + 1) * len(iu[0])] = logm[:, iu[0], iu[1]] * coef
+    return out
+
+
+# Pupille (canal 3) : la luminosité de chaque vidéo pilote le diamètre ; on
+# retire la réponse moyenne de la vidéo, estimée sur les SEULS sujets
+# d'apprentissage du pli (aucun label lu). Sans pupille : canal mis à zéro.
+def fold_physio(phys: np.ndarray, videos: np.ndarray, fit: np.ndarray, use_pupil: bool) -> np.ndarray:
+    out = phys.copy()
+    if not use_pupil:
+        out[:, 3] = 0.0
+        return out
+    has = np.abs(phys[:, 3]).sum(axis=1) > 0
+    for v in set(videos[fit]):
+        sel = fit[(videos[fit] == v) & has[fit]]
+        if len(sel):
+            out[(videos == v) & has, 3] -= phys[sel, 3].mean(axis=0)
+    return out
+
+
 def _torch_models():
     import torch
     from torch import nn
@@ -3244,34 +3366,27 @@ def _torch_models():
     class PhysioBranch(nn.Module):
         def __init__(self, drop=.5):
             super().__init__()
-            self.net = nn.Sequential(nn.Conv1d(3, 8, 5, padding=2), nn.BatchNorm1d(8), nn.ELU(),
+            self.net = nn.Sequential(nn.Conv1d(4, 8, 5, padding=2), nn.BatchNorm1d(8), nn.ELU(),
                                      nn.Conv1d(8, 8, 5, padding=2), nn.ELU(),
                                      nn.AdaptiveAvgPool1d(4), nn.Flatten(), nn.Dropout(drop))
 
         def forward(self, x):
             return self.net(x)
 
-    class Net(nn.Module):
-        def __init__(self, arch, chans, physio):
+    class Net(nn.Module):              # une branche (EEG ou physio), têtes valence + arousal
+        def __init__(self, arch, chans):
             super().__init__()
-            self.eeg = ShallowBranch(chans) if arch == "shallow" else EEGNetBranch(chans)
-            with torch.no_grad():
-                d = self.eeg.eval()(torch.zeros(2, chans, NEURAL_CROP)).shape[1]
-            self.head_eeg = nn.Linear(d, 2)
-            self.physio = PhysioBranch() if physio else None
-            if physio:
-                self.head_phys, self.head_joint = nn.Linear(32, 2), nn.Linear(d + 32, 2)
+            self.arch = arch
+            if arch == "physio":
+                self.branch, d = PhysioBranch(), 32
+            else:
+                self.branch = ShallowBranch(chans) if arch == "shallow" else EEGNetBranch(chans)
+                with torch.no_grad():
+                    d = self.branch.eval()(torch.zeros(2, chans, NEURAL_CROP)).shape[1]
+            self.head = nn.Linear(d, 2)
 
         def forward(self, xe, xp):
-            he = self.eeg(xe)
-            out = {"net_eeg": self.head_eeg(he)}
-            if self.physio is None:
-                out["net_joint"] = out["net_eeg"]
-                return out
-            hp = self.physio(xp)
-            out["net_phys"] = self.head_phys(hp)
-            out["net_joint"] = self.head_joint(torch.cat([he, hp], 1))
-            return out
+            return {"score": self.head(self.branch(xp if self.arch == "physio" else xe))}
     return torch, Net
 
 
@@ -3310,7 +3425,7 @@ def train_network(spec: dict, xe: np.ndarray, xp: np.ndarray, y: np.ndarray, peo
     F = torch.nn.functional
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    model = Net(spec["arch"], xe.shape[1], spec["physio"]).to(device)
+    model = Net(spec["arch"], xe.shape[1]).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
     xe_t = torch.as_tensor(xe[tr]).to(device)
     xp_t = torch.as_tensor(xp[tr]).to(device)
@@ -3339,11 +3454,9 @@ def train_network(spec: dict, xe: np.ndarray, xp: np.ndarray, y: np.ndarray, peo
                 ok = torch.isfinite(yb[:, k])
                 if not ok.any():
                     continue
-                for head, w in (("net_joint", 1.0), ("net_eeg", .5), ("net_phys", .5)):
-                    if head in out and (head == "net_joint" or spec["physio"]):
-                        loss = loss + w * F.binary_cross_entropy_with_logits(out[head][ok, k], yb[ok, k])
+                loss = loss + F.binary_cross_entropy_with_logits(out["score"][ok, k], yb[ok, k])
                 if spec["rank"]:
-                    s = out["net_joint"][:, k]
+                    s = out["score"][:, k]
                     pair = ((sb[:, None] == sb[None, :]) & ok[:, None] & ok[None, :]
                             & (yb[:, None, k] == 1) & (yb[None, :, k] == 0))
                     if pair.any():
@@ -3354,7 +3467,7 @@ def train_network(spec: dict, xe: np.ndarray, xp: np.ndarray, y: np.ndarray, peo
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-        pred = _predict(model, torch, xe[va], xp[va], device, val_starts)["net_joint"]
+        pred = _predict(model, torch, xe[va], xp[va], device, val_starts)["score"]
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             score = float(np.nan_to_num(np.nanmean(
@@ -3500,6 +3613,7 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
     inputs = {False: subject_zscore(eeg, people, (0, 2)).astype(np.float16),
               True: euclidean_align(eeg, people)}
     phys = subject_zscore(physio, people, (0, 2))
+    videos = np.asarray([str(r.get("video")) for r in rows])
     de = de_features(eeg)
     de_z = np.zeros_like(de)
     for p in sorted(set(people)):
@@ -3507,6 +3621,7 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
         med = np.median(de[ix], axis=0)
         mad = 1.4826 * np.median(np.abs(de[ix] - med), axis=0)
         de_z[ix] = (de[ix] - med) / np.where(mad > 1e-9, mad, 1.0)
+    riem = riemann_features(eeg, chans, people)
     # Caractéristiques H4 normalisées comme dans H4 (essais notés de la cible).
     feats, expert = {}, {}
     for k, t in enumerate(NEURAL_TARGETS):
@@ -3523,8 +3638,8 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
     for rel in reliable:
         rel["physio"] = rel["ecg"] or rel["gsr"] or rel["resp"]
     folds = participant_folds(rows)
-    scores = {m: np.full((len(rows), 2), np.nan) for m in ("de_ridge", "ridge", "expert", *NEURAL_SPECS)}
-    heads = {h: np.full((len(rows), 2), np.nan) for h in ("net_joint", "net_eeg", "net_phys")}
+    scores = {m: np.full((len(rows), 2), np.nan)
+              for m in ("de_ridge", "riemann_ridge", "ridge", "expert", *NEURAL_SPECS)}
     splits, train_log, status = [], {}, {}
     for f, (tr, te) in enumerate(folds):
         tr_people = np.random.default_rng(SEED + 100 + f).permutation(sorted(set(people[tr])))
@@ -3537,6 +3652,8 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
         for k, t in enumerate(NEURAL_TARGETS):
             pr, a = _ridge_selected(de_z, y[:, k], fit, es, np.r_[comb, te], people, (1, 10, 100, 1000))
             scores["de_ridge"][np.r_[es, comb, te], k] = pr
+            pr, _ = _ridge_selected(riem, y[:, k], fit, es, np.r_[comb, te], people, (10, 100, 1000, 10000))
+            scores["riemann_ridge"][np.r_[es, comb, te], k] = pr
             pr, a2 = _ridge_selected(feats[t], y[:, k], fit, es, np.r_[comb, te], people, (1, 8, 64, 512))
             scores["ridge"][np.r_[es, comb, te], k] = pr
             if t in expert:
@@ -3547,35 +3664,30 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
             continue
         status[name] = "COMPLETE"
         for f, s in enumerate(splits):
-            pred_te, pred_comb = [], []
+            pred_te = []
+            phys_f = fold_physio(phys, videos, s["fit"], spec.get("pupil", False))
             for seed in range(NEURAL_SEEDS):
-                model, log = train_network(spec, inputs[spec["align"]], phys, y, people, s["fit"], s["es"],
+                model, log = train_network(spec, inputs[spec["align"]], phys_f, y, people, s["fit"], s["es"],
                                            SEED + 1000 * f + seed, device, deadline)
                 train_log.setdefault(name, []).append({"fold": f, "seed": seed, **log})
                 starts = list(range(0, NEURAL_SECONDS * NEURAL_FS - NEURAL_CROP + 1, NEURAL_FS))
                 both = _predict(model, torch, inputs[spec["align"]][np.r_[s["comb"], s["test"]]],
-                                phys[np.r_[s["comb"], s["test"]]], device, starts)
+                                phys_f[np.r_[s["comb"], s["test"]]], device, starts)
                 pred_te.append(both)
                 if time.monotonic() > deadline:
                     break
-            avg = {h: np.mean([p[h] for p in pred_te], axis=0) for h in pred_te[0]}
-            ix = np.r_[s["comb"], s["test"]]
-            scores[name][ix] = avg["net_joint"]
-            if name == "noesis_net":
-                for h in heads:
-                    heads[h][ix] = avg.get(h, avg["net_joint"])
+            scores[name][np.r_[s["comb"], s["test"]]] = np.mean([p["score"] for p in pred_te], axis=0)
             print(f"[NEURAL] {name} pli {f + 1}/{len(splits)} ({time.monotonic() - t0:.0f} s)", flush=True)
             if time.monotonic() > deadline and f < len(splits) - 1:
                 status[name] = "INCOMPLETE_DEADLINE"
                 break
-    # Couche NOESIS (et comparateurs : moyenne, stacking) sur la méthode proposée.
+    # Couche NOESIS (et comparateurs : moyenne, stacking) sur les arguments.
     hybrid = {m: np.full((len(rows), 2), np.nan) for m in ("noesis_hybrid", "stack", "mean")}
-    decisions, traces, weights = [None] * len(rows), [], {}
-    if status.get("noesis_net") == "COMPLETE":
+    traces, weights = [], {}
+    if status.get("eegnet") == "COMPLETE" and status.get("physio_net") == "COMPLETE":
         for k, t in enumerate(NEURAL_TARGETS):
-            names = ["net_joint", "net_eeg", "net_phys", "ridge"] + (["expert"] if t in expert else [])
-            src = {**{h: heads[h][:, k] for h in heads}, "ridge": scores["ridge"][:, k],
-                   "expert": scores["expert"][:, k]}
+            names = ["eegnet", "physio_net", "ridge"] + (["expert"] if t in expert else [])
+            src = {n: scores[n][:, k] for n in names}
             for f, s in enumerate(splits):
                 zc = np.column_stack([_subject_probit(src[n][s["comb"]], people[s["comb"]]) for n in names])
                 zt = np.column_stack([_subject_probit(src[n][s["test"]], people[s["test"]]) for n in names])
@@ -3639,7 +3751,7 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
                   "fold": np.select([np.isin(np.arange(len(rows)), s["test"]) for s in splits],
                                     list(range(len(splits))), -1),
                   **{f"y_{t}": y[:, k] for k, t in enumerate(NEURAL_TARGETS)},
-                  **{f"{m}_{t}": sc[:, k] for m, sc in {**all_scores, **heads}.items()
+                  **{f"{m}_{t}": sc[:, k] for m, sc in all_scores.items()
                      for k, t in enumerate(NEURAL_TARGETS)}}).to_csv(ndir / "predictions.tsv", sep="\t", index=False)
     with (ndir / "reasoning.jsonl").open("w", encoding="utf-8") as fh:
         for x in traces:
@@ -3687,11 +3799,12 @@ def neural_self_test() -> None:
             x[:2] += (2.5 if high else .5) * np.sin(2 * np.pi * 10 * time_axis + rng.uniform(0, 6.28))
             rated.append({"participant": f"S{s:02d}", "recording": f"S{s:02d}_day-1", "marker": k,
                           "rating_valence": 8.0 if high else 2.0, "rating_arousal": 7.0 if high else 3.0,
+                          "video": f"v{k % 10}.mp4",
                           "eeg_bad_channel_fraction": 0.0, "eeg_flat_channel_fraction": 0.0, "ecg_bpm": 70.0,
                           "gsr_std_us": .1, "gsr_median_us": 5.0, "resp_std": 1.0})
             tensors.append({"names": tuple(f"C{c}" for c in range(chans)),
                             "eeg": (gain * mix @ x).astype(np.float16),
-                            "physio": rng.normal(0, 1, (3, PHYSIO_FS * NEURAL_SECONDS)).astype(np.float32)})
+                            "physio": rng.normal(0, 1, (4, PHYSIO_FS * NEURAL_SECONDS)).astype(np.float32)})
             people.append(f"S{s:02d}")
     people = np.asarray(people)
     _, _, eeg, _ = neural_arrays(tensors)
@@ -3704,22 +3817,22 @@ def neural_self_test() -> None:
     w = argument_weights(np.column_stack([np.r_[np.ones(20), -np.ones(20)], rng.normal(size=40)]),
                          np.r_[np.ones(20), np.zeros(20)])
     assert w[0] > w[1] >= 0, "poids des arguments"
-    sc, tr = noesis_arbitrate(np.asarray([[2.0, -1.0]]), np.asarray([1.0, 1.0]), ["net_eeg", "net_phys"],
+    sc, tr = noesis_arbitrate(np.asarray([[2.0, -1.0]]), np.asarray([1.0, 1.0]), ["eegnet", "physio_net"],
                               [{"eeg": True, "physio": False}], .1)
-    assert tr[0]["decision"] == "high" and tr[0]["sapped"] == ["net_phys"] and sc[0] == 2.0, "sape NOESIS"
-    sc, tr = noesis_arbitrate(np.asarray([[2.0, -1.0]]), np.asarray([1.0, 1.0]), ["net_eeg", "net_phys"],
+    assert tr[0]["decision"] == "high" and tr[0]["sapped"] == ["physio_net"] and sc[0] == 2.0, "sape NOESIS"
+    sc, tr = noesis_arbitrate(np.asarray([[2.0, -1.0]]), np.asarray([1.0, 1.0]), ["eegnet", "physio_net"],
                               [{"eeg": True, "physio": True}], .1)
     assert tr[0]["decision"] == "high" and sc[0] == 1.0, "priorité par force"
     saved = NEURAL_EPOCHS, NEURAL_SEEDS, NEURAL_SPECS
     NEURAL_EPOCHS, NEURAL_SEEDS = 8, 1
-    NEURAL_SPECS = {k: saved[2][k] for k in ("noesis_net", "eegnet")}
+    NEURAL_SPECS = {k: saved[2][k] for k in ("eegnet", "physio_net")}
     try:
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             rep = neural_experiment(rated, tensors, Path(tmp), time.monotonic() + 600)
     finally:
         NEURAL_EPOCHS, NEURAL_SEEDS, NEURAL_SPECS = saved
-    auc = rep["results"]["valence"]["noesis_net"]["mean_subject_auc"]
+    auc = rep["results"]["valence"]["eegnet"]["mean_subject_auc"]
     assert auc > .7, f"réseau synthétique : AUC {auc}"
     hyb = rep["results"]["arousal"]["noesis_hybrid"]["mean_subject_auc"]
     assert hyb > .7 and rep["results"]["arousal"]["noesis_decisions"]["coverage"] > 0, "couche NOESIS"
