@@ -3106,6 +3106,14 @@ if _only:
     NEURAL_SPECS = {k: v for k, v in NEURAL_SPECS.items() if k in _only}
 # Arguments arbitrés par NOESIS et capteurs dont ils dépendent (sape).
 NOESIS_ARGS = {"eegnet": ("eeg",), "physio_net": ("physio",), "ridge": ("eeg",), "expert": ("gsr",)}
+# Étape U, produit unifié (EXPLORATOIRE, après la confirmation) : la même couche NOESIS
+# écoute TOUS les arguments disponibles au lieu de 3 ou 4, dont NOESIS-Net (graphe
+# entraînable, règles de l'agent en prémisses). NOESIS-Net traite la qualité du signal
+# par ses propres méta-attaques : aucun capteur ne le sape de l'extérieur. La couche
+# confirmée (noesis_hybrid, stack, mean) reste calculée à l'identique à côté.
+NOESIS_ARGS.update({"shallow": ("eeg",), "de_ridge": ("eeg",), "riemann_ridge": ("eeg",), "noesis_net": ()})
+UNIFIED = os.getenv("HABS_UNIFIED", "1") == "1"
+FULL_ARGS = ("eegnet", "physio_net", "shallow", "ridge", "de_ridge", "riemann_ridge", "noesis_net", "expert")
 
 
 def gsr_microsiemens(values: np.ndarray, unit: str) -> np.ndarray | None:
@@ -3543,6 +3551,38 @@ def noesis_arbitrate(z: np.ndarray, w: np.ndarray, names: list[str], reliable: l
     return scores, traces
 
 
+# Découpe d'un pli : dans les sujets d'entraînement, 15 % pour l'arrêt précoce, 15 % pour
+# les poids NOESIS, le reste pour l'apprentissage. Déterministe (graine, numéro du pli).
+def neural_split(people: np.ndarray, tr: np.ndarray, te: np.ndarray, f: int) -> dict:
+    tr_people = np.random.default_rng(SEED + 100 + f).permutation(sorted(set(people[tr])))
+    n = max(2, int(round(.15 * len(tr_people))))
+    es_p, comb_p = set(tr_people[:n]), set(tr_people[n:2 * n])
+    return {"fit": np.asarray([i for i in tr if people[i] not in es_p | comb_p]),
+            "es": np.asarray([i for i in tr if people[i] in es_p]),
+            "comb": np.asarray([i for i in tr if people[i] in comb_p]), "test": te}
+
+
+# Couche NOESIS sur une liste d'arguments, pour une cible : dans chaque pli, poids appris
+# sur le groupe de combinaison, arbitrage sur le test. Rend aussi les deux comparateurs
+# (stacking, moyenne), les poids par pli et la trace de chaque essai de test.
+def noesis_layer(src: dict, names: list[str], splits: list[dict], people: np.ndarray, yk: np.ndarray,
+                 reliable: list[dict]) -> dict:
+    out = {m: np.full(len(people), np.nan) for m in ("noesis", "stack", "mean")}
+    weights, traces = [], []
+    for f, s in enumerate(splits):
+        zc = np.column_stack([_subject_probit(src[n][s["comb"]], people[s["comb"]]) for n in names])
+        zt = np.column_stack([_subject_probit(src[n][s["test"]], people[s["test"]]) for n in names])
+        w = argument_weights(zc, yk[s["comb"]])
+        weights.append(dict(zip(names, np.round(w, 4).tolist())))
+        tau = float(np.median(np.abs(zc) * w)) if np.any(w > 0) else 0.0
+        sc, tr_ = noesis_arbitrate(zt, w, names, [reliable[i] for i in s["test"]], tau)
+        out["noesis"][s["test"]] = sc
+        out["stack"][s["test"]] = zt @ w
+        out["mean"][s["test"]] = zt.mean(axis=1)
+        traces += [(f, i, tr_i) for i, tr_i in zip(s["test"], tr_)]
+    return {**out, "weights": weights, "traces": traces}
+
+
 def _ridge_high(xtr, ytr, xte, alpha) -> np.ndarray:
     scores, labels = ridge_arrays(xtr, ["high" if v == 1 else "low" for v in ytr], xte, alpha)
     return scores[:, labels.index("high")] if "high" in labels else np.full(len(xte), .5)
@@ -3644,13 +3684,8 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
               for m in ("de_ridge", "riemann_ridge", "ridge", "expert", *NEURAL_SPECS)}
     splits, train_log, status = [], {}, {}
     for f, (tr, te) in enumerate(folds):
-        tr_people = np.random.default_rng(SEED + 100 + f).permutation(sorted(set(people[tr])))
-        n = max(2, int(round(.15 * len(tr_people))))
-        es_p, comb_p = set(tr_people[:n]), set(tr_people[n:2 * n])
-        fit = np.asarray([i for i in tr if people[i] not in es_p | comb_p])
-        es = np.asarray([i for i in tr if people[i] in es_p])
-        comb = np.asarray([i for i in tr if people[i] in comb_p])
-        splits.append({"fit": fit, "es": es, "comb": comb, "test": te})
+        splits.append(neural_split(people, tr, te, f))
+        fit, es, comb = (splits[-1][x] for x in ("fit", "es", "comb"))
         for k, t in enumerate(NEURAL_TARGETS):
             pr, a = _ridge_selected(de_z, y[:, k], fit, es, np.r_[comb, te], people, (1, 10, 100, 1000))
             scores["de_ridge"][np.r_[es, comb, te], k] = pr
@@ -3660,6 +3695,16 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
             scores["ridge"][np.r_[es, comb, te], k] = pr
             if t in expert:
                 scores["expert"][:, k] = expert[t]
+    nn_info = None
+    if UNIFIED:
+        # Argument NOESIS-Net : mêmes découpes que les réseaux, entraîné sur CPU avant eux.
+        try:
+            scores["noesis_net"], nn_info = noesisnet_argument(rows, splits,
+                                                               min(deadline, time.monotonic() + NN_BUDGET_S))
+        except (ValueError, RuntimeError, KeyError, IndexError, np.linalg.LinAlgError) as exc:
+            nn_info = {"status": "FAILED", "reason": repr(exc)}
+            print(f"[UNIFIE] argument NOESIS-Net en échec : {exc!r}", flush=True)
+        status["noesis_net"] = nn_info["status"]
     for name, spec in NEURAL_SPECS.items():
         if time.monotonic() > deadline:
             status[name] = "SKIPPED_DEADLINE"
@@ -3686,25 +3731,35 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
     # Couche NOESIS (et comparateurs : moyenne, stacking) sur les arguments.
     hybrid = {m: np.full((len(rows), 2), np.nan) for m in ("noesis_hybrid", "stack", "mean")}
     traces, weights = [], {}
+    full_traces, full_weights, full_names = [], {}, {}
+    test_all = np.concatenate([s["test"] for s in splits])
+
+    def trace_rows(t, k, layer):
+        return [{"target": t, "fold": f, "participant": people[i], "recording": rows[i]["recording"],
+                 "marker": rows[i]["marker"],
+                 "label": None if not np.isfinite(y[i, k]) else ("high" if y[i, k] else "low"), **tr_i}
+                for f, i, tr_i in layer["traces"]]
+
     if status.get("eegnet") == "COMPLETE" and status.get("physio_net") == "COMPLETE":
         for k, t in enumerate(NEURAL_TARGETS):
             names = ["eegnet", "physio_net", "ridge"] + (["expert"] if t in expert else [])
-            src = {n: scores[n][:, k] for n in names}
-            for f, s in enumerate(splits):
-                zc = np.column_stack([_subject_probit(src[n][s["comb"]], people[s["comb"]]) for n in names])
-                zt = np.column_stack([_subject_probit(src[n][s["test"]], people[s["test"]]) for n in names])
-                w = argument_weights(zc, y[s["comb"], k])
-                weights.setdefault(t, []).append(dict(zip(names, np.round(w, 4).tolist())))
-                tau = float(np.median(np.abs(zc) * w)) if np.any(w > 0) else 0.0
-                sc, tr_ = noesis_arbitrate(zt, w, names, [reliable[i] for i in s["test"]], tau)
-                hybrid["noesis_hybrid"][s["test"], k] = sc
-                hybrid["stack"][s["test"], k] = zt @ w
-                hybrid["mean"][s["test"], k] = zt.mean(axis=1)
-                for i, tr_i in zip(s["test"], tr_):
-                    traces.append({"target": t, "fold": f, "participant": people[i],
-                                   "recording": rows[i]["recording"], "marker": rows[i]["marker"],
-                                   "label": None if not np.isfinite(y[i, k]) else ("high" if y[i, k] else "low"),
-                                   **tr_i})
+            layer = noesis_layer({n: scores[n][:, k] for n in names}, names, splits, people, y[:, k], reliable)
+            weights[t] = layer["weights"]
+            for m, key in (("noesis_hybrid", "noesis"), ("stack", "stack"), ("mean", "mean")):
+                hybrid[m][:, k] = layer[key]
+            traces += trace_rows(t, k, layer)
+        if UNIFIED:
+            # Produit unifié : tous les arguments complets, même couche, mêmes découpes.
+            hybrid.update({m: np.full((len(rows), 2), np.nan) for m in ("noesis_full", "stack_full", "mean_full")})
+            for k, t in enumerate(NEURAL_TARGETS):
+                names = [n for n in FULL_ARGS if n in scores and (n != "expert" or t in expert)
+                         and status.get(n, "COMPLETE") == "COMPLETE" and np.isfinite(scores[n][test_all, k]).any()]
+                full_names[t] = names
+                layer = noesis_layer({n: scores[n][:, k] for n in names}, names, splits, people, y[:, k], reliable)
+                full_weights[t] = layer["weights"]
+                for m, key in (("noesis_full", "noesis"), ("stack_full", "stack"), ("mean_full", "mean")):
+                    hybrid[m][:, k] = layer[key]
+                full_traces += trace_rows(t, k, layer)
     # Métriques par sujet sur le test (chaque sujet est testé une seule fois).
     test_ix = np.concatenate([s["test"] for s in splits])
     all_scores = {**scores, **hybrid}
@@ -3729,19 +3784,25 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
             ref = per_subject[t].get("ridge")
         results[t] = {m: _neural_stats(per, ref) for m, per in per_subject[t].items() if per}
         # Décisions NOESIS : précision et couverture, comparées au stacking le plus
-        # confiant à couverture égale (leçon 18).
-        tt = [x for x in traces if x["target"] == t and x["label"] is not None]
-        dec = [x for x in tt if x["decision"] != "ABSTAIN"]
-        if tt:
-            lab = {(x["participant"], x["recording"], x["marker"]): x for x in tt}
-            idx = [i for i in test_ix if (people[i], rows[i]["recording"], rows[i]["marker"]) in lab]
-            conf = np.abs(hybrid["stack"][idx, k])
-            correct = (hybrid["stack"][idx, k] > 0) == (y[idx, k] == 1)
-            top = np.argsort(-conf)[:len(dec)]
-            results[t]["noesis_decisions"] = {
-                "coverage": round(len(dec) / len(tt), 4),
-                "accuracy_decided": round(float(np.mean([x["decision"] == x["label"] for x in dec])), 4) if dec else None,
-                "stack_confident_same_coverage": round(float(np.mean(correct[top])), 4) if len(top) else None}
+        # confiant à couverture égale (leçon 18). Même calcul pour la couche unifiée.
+        for key, trs, stack in (("noesis_decisions", traces, "stack"),
+                                ("noesis_full_decisions", full_traces, "stack_full")):
+            tt = [x for x in trs if x["target"] == t and x["label"] is not None]
+            dec = [x for x in tt if x["decision"] != "ABSTAIN"]
+            if tt:
+                lab = {(x["participant"], x["recording"], x["marker"]): x for x in tt}
+                idx = [i for i in test_ix if (people[i], rows[i]["recording"], rows[i]["marker"]) in lab]
+                conf = np.abs(hybrid[stack][idx, k])
+                correct = (hybrid[stack][idx, k] > 0) == (y[idx, k] == 1)
+                top = np.argsort(-conf)[:len(dec)]
+                results[t][key] = {
+                    "coverage": round(len(dec) / len(tt), 4),
+                    "accuracy_decided": round(float(np.mean([x["decision"] == x["label"] for x in dec])), 4) if dec else None,
+                    "stack_confident_same_coverage": round(float(np.mean(correct[top])), 4) if len(top) else None}
+        if per_subject[t].get("noesis_full") and per_subject[t].get("noesis_hybrid"):
+            results[t]["unified_minus_confirmed"] = {
+                m: _neural_stats(per_subject[t][m], per_subject[t]["noesis_hybrid"]).get("minus_reference")
+                for m in ("noesis_full", "stack_full", "mean_full") if per_subject[t].get(m)}
     # Critères (à figer en N6) : N-A arousal vs théorie experte, N-B valence vs ridge multi.
     verdict = {}
     for crit, t in (("N-A", "arousal"), ("N-B", "valence")):
@@ -3758,11 +3819,21 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
     with (ndir / "reasoning.jsonl").open("w", encoding="utf-8") as fh:
         for x in traces:
             fh.write(json.dumps(x, ensure_ascii=False) + "\n")
+    if full_traces:
+        with (ndir / "reasoning_unified.jsonl").open("w", encoding="utf-8") as fh:
+            for x in full_traces:
+                fh.write(json.dumps(x, ensure_ascii=False) + "\n")
     report = {"status": "EXPLORATORY" if SUBSET == "dev" else "CONFIRMATION",
               "trials": len(rows), "participants": len(set(people)), "channels": len(chans),
               "device": device, "seeds": NEURAL_SEEDS, "max_epochs": NEURAL_EPOCHS,
               "models_status": status, "results": results, "criteria": verdict,
               "argument_weights": weights, "training": train_log,
+              "unified": None if not UNIFIED else {
+                  "status": "EXPLORATORY", "arguments": full_names, "argument_weights": full_weights,
+                  "noesis_net": nn_info,
+                  "caveat": ("exploratoire : conçu après lecture du jeu de confirmation ; les règles de l'agent "
+                             "viennent de ses participants ; seuls noesis_hybrid / stack / mean relèvent du "
+                             "protocole pré-enregistré")},
               "seconds": round(time.monotonic() - t0, 1),
               "protocol": ("4 plis par participant (graine 2026, comme H4) ; dans le train : 70 % "
                            "apprentissage, 15 % arrêt précoce et alpha, 15 % poids NOESIS ; AUC par "
@@ -3793,7 +3864,7 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
 # n'agissent que par méta-attaque : Artefact EEG ⊣ (EEG → classe)), « mixte »
 # (+ prémisses lisant tous les capteurs), « regles » (mixte + une prémisse par
 # règle répliquée de l'agent de découverte, reliée à la classe qu'elle attaque).
-NOESISNET = os.getenv("HABS_NOESISNET", "1") == "1"
+NOESISNET = os.getenv("HABS_NOESISNET", "0") == "1"
 NN_BUDGET_S = float(os.getenv("HABS_NOESISNET_BUDGET_S", "600"))
 NN_EPOCHS = max(1, int(os.getenv("HABS_NOESISNET_EPOCHS", "25")))
 NN_SEEDS = max(1, int(os.getenv("HABS_NOESISNET_SEEDS", "2")))
@@ -4186,19 +4257,9 @@ def _nn_task(task: tuple) -> dict | None:
     return out
 
 
-# Rôle : étape R complète. (1) Validation croisée à 4 plis par participant sur `rated` (mêmes plis que H4) ;
-# (2) test EXTERNE : entraînement sur tous les participants de `rated`, test sur `rated_dev`, jamais vus.
-# Dans chaque découpe, 15 % des sujets d'entraînement servent à l'arrêt précoce. Entrées : variables en z
-# robuste par personne (sans label) ; qualité standardisée sur l'entraînement, lue par les seules prémisses
-# de qualité. Comparateur : ridge sur les mêmes variables.
-def noesisnet_experiment(rated: list[dict], rated_dev: list[dict], ndir: Path, deadline: float) -> dict:
-    t0 = time.monotonic()
-    ndir.mkdir(parents=True, exist_ok=True)
-    rows = list(rated) + list(rated_dev)
-    n_conf = len(rated)
-    people = np.asarray([str(r["participant"]) for r in rows])
-    if len(set(people[:n_conf])) < 8:
-        return {"status": "TOO_FEW_PARTICIPANTS"}
+# Entrées de NOESIS-Net pour une liste d'essais : variables en z robuste par personne (sans label),
+# variables de qualité brutes (standardisées plus tard sur l'entraînement), cibles binaires.
+def nn_inputs(rows: list[dict], people: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict]:
     table = pd.DataFrame(rows)
     num = lambda cols: table.reindex(columns=cols).apply(pd.to_numeric, errors="coerce").to_numpy(float)
     raw = num(NN_FEATURES)
@@ -4218,6 +4279,56 @@ def noesisnet_experiment(rated: list[dict], rated_dev: list[dict], ndir: Path, d
     for t in ("valence", "arousal"):
         v = num([f"rating_{t}"])[:, 0]
         y[t] = np.where(v > VALENCE_MIDPOINT, 1.0, np.where(v < VALENCE_MIDPOINT, 0.0, np.nan))
+    return X, Q, y
+
+
+# Rôle : NOESIS-Net comme ARGUMENT du produit unifié. Pour chaque découpe de l'étape neuronale,
+# un réseau « regles » (structure mixte + règles de l'agent quand la cible en a) est entraîné sur
+# « fit », arrêté sur « es », et donne ses scores sur « comb » et « test », comme les autres arguments.
+def noesisnet_argument(rows: list[dict], splits: list[dict], deadline: float) -> tuple[np.ndarray, dict]:
+    t0 = time.monotonic()
+    people = np.asarray([str(r["participant"]) for r in rows])
+    X, Q, y = nn_inputs(rows, people)
+    lab = lambda idx, t: np.asarray([i for i in idx if np.isfinite(y[t][i])], dtype=int)
+    cuts = {f"u{f}": {t: (lab(s["fit"], t), lab(s["es"], t), np.r_[s["comb"], s["test"]].astype(int)) for t in y}
+            for f, s in enumerate(splits)}
+    _NN_STATE.update({"X": X, "Q": Q, "y": y, "people": people, "splits": cuts, "deadline": deadline})
+    tasks = [(t, name, "regles", 1000 * f + g) for g in range(NN_SEEDS) for t in NEURAL_TARGETS
+             for f, name in enumerate(cuts)]
+    workers = permutation_workers()
+    print(f"[UNIFIE] argument NOESIS-Net : {len(tasks)} entraînements, {min(workers, len(tasks))} processus", flush=True)
+    done = [d for d in parallel_map(_nn_task, tasks, workers) if d is not None]
+    score, structure = np.full((len(rows), 2), np.nan), {}
+    for k, t in enumerate(NEURAL_TARGETS):
+        for name in cuts:                       # dans l'ordre des plis, comme les réseaux torch
+            ds = [d for d in done if d["task"][0] == t and d["task"][1] == name]
+            if ds:
+                score[cuts[name][t][2], k] = np.mean([d["score"] for d in ds], axis=0)
+            for d in ds:
+                if "structure" in d:
+                    structure.setdefault(t, {})[name] = {**d["structure"], "epochs": d["epochs"], "val_auc": d["val_auc"]}
+    info = {"status": "COMPLETE" if len(done) == len(tasks) else "INCOMPLETE_DEADLINE",
+            "trainings_done": len(done), "trainings_planned": len(tasks), "seeds": NN_SEEDS,
+            "rules": {t: len(NN_AGENT_RULES.get(t, [])) for t in NEURAL_TARGETS}, "structure": structure,
+            "seconds": round(time.monotonic() - t0, 1)}
+    print(f"[UNIFIE] argument NOESIS-Net : {info['status']}, {info['seconds']} s", flush=True)
+    return score, info
+
+
+# Rôle : étape R complète. (1) Validation croisée à 4 plis par participant sur `rated` (mêmes plis que H4) ;
+# (2) test EXTERNE : entraînement sur tous les participants de `rated`, test sur `rated_dev`, jamais vus.
+# Dans chaque découpe, 15 % des sujets d'entraînement servent à l'arrêt précoce. Entrées : variables en z
+# robuste par personne (sans label) ; qualité standardisée sur l'entraînement, lue par les seules prémisses
+# de qualité. Comparateur : ridge sur les mêmes variables.
+def noesisnet_experiment(rated: list[dict], rated_dev: list[dict], ndir: Path, deadline: float) -> dict:
+    t0 = time.monotonic()
+    ndir.mkdir(parents=True, exist_ok=True)
+    rows = list(rated) + list(rated_dev)
+    n_conf = len(rated)
+    people = np.asarray([str(r["participant"]) for r in rows])
+    if len(set(people[:n_conf])) < 8:
+        return {"status": "TOO_FEW_PARTICIPANTS"}
+    X, Q, y = nn_inputs(rows, people)
     conf = np.arange(n_conf)
     folds = participant_folds(rows[:n_conf])
     cuts = [(f"pli{k}", tr, te) for k, (tr, te) in enumerate(folds)]
