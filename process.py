@@ -61,6 +61,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy import sparse
 from scipy.signal import butter, find_peaks, resample_poly, sosfiltfilt, welch
 from scipy.stats import norm, rankdata, wilcoxon
 
@@ -563,9 +564,9 @@ def physiological_features(raw: dict) -> dict:
             if unit in ("us", "µs", "μs") and np.median(np.abs(values)) > 1000:
                 unit = "uv"
             if unit in ("uv", "µv", "μv"):
-                # Table tension -> résistance (SenseBox ANT Neuro). ATTENTION :
-                # source introuvable dans bdf_loader.py, les .record_map et le
-                # Dataset Paper ; à confirmer auprès des mentors HABS.
+                # Table tension -> résistance (SenseBox ANT Neuro) : identique à
+                # uV_to_uS() du bdf_loader.py officiel (version à jour du template
+                # HABS), confirmé par les organisateurs le 2026-11-09.
                 voltage_v = [-2.14, -1.99755, -1.59528, .0167, 1.70074, 2.00199]
                 resistance_kohm = [1000, 500, 250, 125, 50, 25]
                 resistance = np.interp(values / 1e6, voltage_v, resistance_kohm)
@@ -3776,6 +3777,564 @@ def neural_experiment(rated: list[dict], tensors: list, ndir: Path, deadline: fl
     return report
 
 
+# ---------------------------------------------------------------------------
+# Étape R : NOESIS-Net, réseau à équilibre argumentatif, sur les variables.
+# ---------------------------------------------------------------------------
+# Port fidèle de article/noesis_net.py (N. Mohammedi ; opérateur CDLFP de
+# NOESIS v7, Déf. 6.2) : graphe réifié, état (I, O) par nœud, poids w_r appris
+# sur chaque relation, y compris celles qui attaquent une relation.
+#     e_r = w_r·I_s·I_r ; d_r = 1 − w_r·(1 − O_s)(1 − O_r)
+#     A_v = Π d_r (acceptation) ; R_v = 1 − Π (1 − e_r) (rejet)
+# Passe avant : itération de Kleene depuis le bas, prémisses fixées par un
+# encodeur appris ; passe arrière : rétropropagation exacte dans l'itération
+# déroulée. --self-test vérifie l'égalité avec le fichier d'origine.
+# Topologies comparées sur les mêmes plis : « generique » (gabarit de
+# l'article), « capteurs » (prémisses par capteur ; les prémisses de QUALITÉ
+# n'agissent que par méta-attaque : Artefact EEG ⊣ (EEG → classe)), « mixte »
+# (+ prémisses lisant tous les capteurs), « regles » (mixte + une prémisse par
+# règle répliquée de l'agent de découverte, reliée à la classe qu'elle attaque).
+NOESISNET = os.getenv("HABS_NOESISNET", "1") == "1"
+NN_BUDGET_S = float(os.getenv("HABS_NOESISNET_BUDGET_S", "600"))
+NN_EPOCHS = max(1, int(os.getenv("HABS_NOESISNET_EPOCHS", "25")))
+NN_SEEDS = max(1, int(os.getenv("HABS_NOESISNET_SEEDS", "2")))
+NN_MODELS = [m for m in os.getenv("HABS_NOESISNET_MODELS", "generique,capteurs,mixte,regles").split(",") if m]
+NN_FEATURES = [f for f in TABLE_FEATURES if f not in QUALITY_FEATURES]
+NN_GROUPS = {"eeg": 6, "gsr": 3, "ecg": 2, "resp": 2}
+NN_MIXED = 4
+# Règles répliquées de l'agent de découverte (LLM propose, statistique décide ;
+# découverte sur 140 participants de confirmation, réplication sur 141 autres,
+# même sens chez les 23 de développement). Règles jugées « artefact probable »
+# (gamma, delta frontal) écartées. (terme, sens, seuil en écarts robustes),
+# terme = variable ou "A - B". ATTENTION : ces règles viennent des participants
+# de confirmation -> la validation croisée du modèle « regles » y est optimiste ;
+# son test honnête est le test externe sur les participants de développement.
+NN_AGENT_RULES = {"arousal": [
+    ([("gsr_phasic_us_s_late", "haut")], 1.0, "high"),
+    ([("eeg_alpha_posterior", "haut")], .25, "low"),
+    ([("eeg_alpha_posterior", "bas")], .25, "high"),
+    ([("gsr_std_us", "haut")], 1.0, "high"),
+    ([("gsr_phasic_us_s", "haut")], 1.0, "high"),
+    ([("gsr_phasic_us_s_late - gsr_phasic_us_s", "haut")], .5, "high"),
+    ([("eeg_alpha_frontal - eeg_alpha_posterior", "haut")], .25, "high"),
+    ([("eeg_alpha_frontal - eeg_alpha_posterior", "haut"), ("gsr_phasic_us_s_late", "haut")], .5, "high"),
+    ([("eeg_theta_frontal", "haut"), ("eeg_alpha_posterior", "bas")], .25, "high"),
+    ([("eeg_beta_frontal", "haut"), ("eeg_alpha_posterior", "bas")], 1.0, "high"),
+    ([("gsr_slope_us_s_late", "haut"), ("gsr_phasic_us_s_late", "haut")], 1.0, "high")],
+    "valence": []}
+NN_EPS = 1e-12
+
+
+def nn_sigmoid(z):
+    return 1.0 / (1.0 + np.exp(-np.clip(z, -60, 60)))
+
+
+class NNTopology:
+    """Graphe réifié. Nœuds : [prémisses | cachés | classes | relations]."""
+
+    def __init__(self, P, H, C, src, tgt, order):
+        self.P, self.H, self.C = P, H, C
+        self.src = np.asarray(src, dtype=np.int64)
+        self.tgt = np.asarray(tgt, dtype=np.int64)
+        self.order = np.asarray(order, dtype=np.int64)
+        self.E = len(self.src)
+        self.base = P + H + C
+        self.N = self.base + self.E
+        self.node = self.base + np.arange(self.E)
+        assert (self.tgt >= P).all(), "une prémisse fixée ne peut pas être cible"
+        self.free = np.ones(self.N)
+        self.free[:P] = 0.0
+        k = np.arange(self.E)
+        one = np.ones(self.E)
+        shape = (self.N, self.E)
+        self.Tm = sparse.csr_matrix((one, (self.tgt, k)), shape=shape)
+        self.Sm = sparse.csr_matrix((one, (self.src, k)), shape=shape)
+        self.Rm = sparse.csr_matrix((one, (self.node, k)), shape=shape)
+        self.fan_in = np.maximum(np.bincount(self.tgt, minlength=self.N), 1)
+        self.cls = np.arange(P + H, P + H + C)
+
+
+def nn_build_topology(P, H, C, recurrent=True, skip=True, meta_per_rel=1, max_order=2, meta_frac=1.0, seed=0):
+    """Gabarit générique de l'article : attaques denses d'ordre 1, méta-attaques tirées au hasard."""
+    rng = np.random.default_rng(seed)
+    prem, hid, cls = np.arange(P), np.arange(P, P + H), np.arange(P + H, P + H + C)
+    src, tgt, order = [], [], []
+
+    def add(s, t, o):
+        src.append(int(s)); tgt.append(int(t)); order.append(o)
+        return len(src) - 1
+    first = []
+    for p in prem:
+        for h in hid:
+            first.append(add(p, h, 1))
+    if recurrent:
+        for a in hid:
+            for b in hid:
+                if a != b:
+                    first.append(add(a, b, 1))
+    for h in hid:
+        for c in cls:
+            first.append(add(h, c, 1))
+    if skip:
+        for p in prem:
+            for c in cls:
+                first.append(add(p, c, 1))
+    base = P + H + C
+    pool = np.concatenate([prem, hid])
+    prev = first
+    for o in range(2, max_order + 1):
+        new = []
+        for k in prev:
+            if rng.random() > meta_frac:
+                continue
+            for _ in range(meta_per_rel):
+                s = rng.choice(pool)
+                new.append(add(s, base + k, o))
+        prev = new
+    return NNTopology(P, H, C, src, tgt, order)
+
+
+class NoesisNet:
+    def __init__(self, d_in, topo, lam=1.0, K=40, tol=1e-7, seed=0, w_init=1.5, meta_init=0.08):
+        self.t = topo
+        self.d = d_in
+        self.lam, self.K, self.tol = lam, K, tol
+        rng = np.random.default_rng(seed)
+        P = topo.P
+        self.Wenc = rng.normal(0, 1.0 / np.sqrt(d_in), size=(d_in, P * 3))
+        self.benc = np.zeros(P * 3)
+        w0 = np.minimum(0.5, w_init / topo.fan_in[topo.tgt])
+        w0 = np.where(topo.order > 1, meta_init, w0)
+        self.omega = np.log(w0 / (1 - w0)) + rng.normal(0, 0.3, size=topo.E)
+
+    def params(self):
+        return {"Wenc": self.Wenc, "benc": self.benc, "omega": self.omega}
+
+    @property
+    def w(self):
+        return nn_sigmoid(self.omega)
+
+    def encode(self, X):                       # données -> prémisses cohérentes (I + O <= 1)
+        z = (X @ self.Wenc + self.benc).reshape(len(X), self.t.P, 3)
+        z = z - z.max(axis=2, keepdims=True)
+        p = np.exp(z)
+        p /= p.sum(axis=2, keepdims=True)
+        return p                               # p[..., 0] = I, p[..., 1] = O, p[..., 2] = indécis
+
+    def _aggregates(self, I, O, w):
+        t = self.t
+        Is, Ir = I[:, t.src], I[:, t.node]
+        Os, Or = O[:, t.src], O[:, t.node]
+        e = w * Is * Ir
+        n = w * (1 - Os) * (1 - Or)
+        ome = np.maximum(1 - e, NN_EPS)
+        omn = np.maximum(1 - n, NN_EPS)
+        A = np.exp((t.Tm @ np.log(omn).T).T)
+        R = 1 - np.exp((t.Tm @ np.log(ome).T).T)
+        return Is, Ir, Os, Or, ome, omn, A, R
+
+    def _step(self, I, O, w):
+        *_, A, R = self._aggregates(I, O, w)
+        m, lam = self.t.free, self.lam
+        return (I + lam * m * (A - I), O + lam * m * (R - O))
+
+    def forward(self, X, store=False):
+        w = self.w
+        p = self.encode(X)
+        I = np.zeros((p.shape[0], self.t.N)); O = np.zeros((p.shape[0], self.t.N))
+        I[:, :self.t.P] = p[:, :, 0]
+        O[:, :self.t.P] = p[:, :, 1]
+        traj = [(I, O)]
+        for _ in range(self.K):
+            I2, O2 = self._step(I, O, w)
+            delta = max(np.abs(I2 - I).max(), np.abs(O2 - O).max())
+            I, O = I2, O2
+            if store:
+                traj.append((I, O))
+            if delta < self.tol:
+                break
+        return I, O, p, traj
+
+    def scores(self, X, alpha=1.0):
+        I, O, *_ = self.forward(X)
+        c = self.t.cls
+        return I[:, c] * (1 - O[:, c]) ** alpha
+
+    def loss_and_grad(self, X, Y):
+        """Y : one-hot (B, C). Cible : classe vraie IN (1,0), autres OUT (0,1). Rétropropagation déroulée."""
+        t, lam, m = self.t, self.lam, self.t.free
+        w = self.w
+        B = len(X)
+        I, O, p, traj = self.forward(X, store=True)
+        c = t.cls
+        Ic = np.clip(I[:, c], 1e-7, 1 - 1e-7)
+        Oc = np.clip(O[:, c], 1e-7, 1 - 1e-7)
+        loss = -(Y * np.log(Ic) + (1 - Y) * np.log(1 - Ic) + (1 - Y) * np.log(Oc) + Y * np.log(1 - Oc)).sum() / B
+        gI = np.zeros_like(I); gO = np.zeros_like(O)
+        gI[:, c] = (-(Y / Ic) + (1 - Y) / (1 - Ic)) / B
+        gO[:, c] = (-((1 - Y) / Oc) + Y / (1 - Oc)) / B
+        gw = np.zeros(t.E)
+        for Ik, Ok in reversed(traj[:-1]):
+            Is, Ir, Os, Or, ome, omn, A, R = self._aggregates(Ik, Ok, w)
+            gA = lam * m * gI
+            gR = lam * m * gO
+            gl_d = (gA * A)[:, t.tgt]
+            gl_e = (-gR * (1 - R))[:, t.tgt]
+            g_n = -gl_d / omn
+            g_e = -gl_e / ome
+            gw += (g_e * Is * Ir + g_n * (1 - Os) * (1 - Or)).sum(axis=0)
+            gIs, gIr = g_e * w * Ir, g_e * w * Is
+            gOs, gOr = -g_n * w * (1 - Or), -g_n * w * (1 - Os)
+            keep = 1 - lam * m
+            gI = gI * keep + (t.Sm @ gIs.T).T + (t.Rm @ gIr.T).T
+            gO = gO * keep + (t.Sm @ gOs.T).T + (t.Rm @ gOr.T).T
+        g = np.zeros_like(p)
+        g[:, :, 0] = gI[:, :t.P]
+        g[:, :, 1] = gO[:, :t.P]
+        gz = p * (g - (p * g).sum(axis=2, keepdims=True))
+        gz = gz.reshape(B, -1)
+        return loss, {"Wenc": X.T @ gz, "benc": gz.sum(axis=0), "omega": gw * w * (1 - w)}
+
+    def spectral_radius(self, iters=100):
+        """ρ(M(w)) : certificat de contraction de NOESIS v7 (Thm 8.4, ρ < 1)."""
+        t, w, N = self.t, self.w, self.t.N
+        rows = np.concatenate([t.tgt, t.tgt, N + t.tgt, N + t.tgt])
+        cols = np.concatenate([N + t.src, N + t.node, t.src, t.node])
+        M = sparse.csr_matrix((np.concatenate([w, w, w, w]), (rows, cols)), shape=(2 * N, 2 * N))
+        v = np.ones(2 * N) / np.sqrt(2 * N)
+        for _ in range(iters):
+            v = M @ v + v
+            v /= np.linalg.norm(v)
+        return float(v @ (M @ v))
+
+
+class NNAdam:
+    def __init__(self, params, lr=0.02, b1=0.9, b2=0.999):
+        self.lr, self.b1, self.b2, self.k = lr, b1, b2, 0
+        self.m = {k: np.zeros_like(v) for k, v in params.items()}
+        self.v = {k: np.zeros_like(v) for k, v in params.items()}
+
+    def step(self, params, grads):
+        self.k += 1
+        for k in params:
+            self.m[k] = self.b1 * self.m[k] + (1 - self.b1) * grads[k]
+            self.v[k] = self.b2 * self.v[k] + (1 - self.b2) * grads[k] ** 2
+            mh = self.m[k] / (1 - self.b1 ** self.k)
+            vh = self.v[k] / (1 - self.b2 ** self.k)
+            params[k] -= self.lr * mh / (np.sqrt(vh) + 1e-8)
+
+
+def nn_sensor(f: str) -> str:
+    return f.split(" - ")[0].strip().split("_")[0]
+
+
+# Topologie structurée. Prémisses : [capteurs | mixtes | règles | qualité EEG (2) | qualité GSR (1)].
+# Classes : 0 = HAUT, 1 = BAS. Une prémisse de qualité n'a aucune attaque d'ordre 1 : elle ne peut que
+# méta-attaquer les relations dont la source lit son capteur. Une prémisse de règle n'attaque que la
+# classe opposée à sa conclusion. Le masque fixe ce que chaque prémisse a le droit de lire.
+def nn_structured(mixed: int, rules: list, H: int = 4):
+    feats, nq = NN_FEATURES, len(QUALITY_FEATURES) + 2
+    sens = np.asarray([nn_sensor(f) for f in feats])
+    reads, kind = [], []
+    for g, n in NN_GROUPS.items():
+        reads += [{g}] * n; kind += ["capteur"] * n
+    reads += [set(NN_GROUPS)] * mixed; kind += ["mixte"] * mixed
+    for terms, _, _ in rules:
+        reads.append({nn_sensor(x) for f, _ in terms for x in f.split(" - ")}); kind.append("regle")
+    n_sig = len(reads)
+    q_eeg, q_gsr = [n_sig, n_sig + 1], [n_sig + 2]
+    Pn = n_sig + 3
+    hid, cls = np.arange(Pn, Pn + H), np.arange(Pn + H, Pn + H + 2)
+    base = Pn + H + 2
+    src, tgt, order, rule_rel = [], [], [], []
+    for s in range(n_sig):
+        if kind[s] != "regle":
+            for h in hid:
+                src.append(s); tgt.append(h); order.append(1)
+    for a in hid:
+        for b in hid:
+            if a != b:
+                src.append(a); tgt.append(b); order.append(1)
+    for h in hid:
+        for c in cls:
+            src.append(h); tgt.append(c); order.append(1)
+    r = 0
+    for s in range(n_sig):
+        if kind[s] == "regle":
+            rule_rel.append(len(src))
+            src.append(s); tgt.append(cls[1] if rules[r][2] == "high" else cls[0]); order.append(1)
+            r += 1
+        else:
+            for c in cls:
+                src.append(s); tgt.append(c); order.append(1)
+    for k in range(len(src)):                       # méta-attaques de fiabilité
+        if src[k] < n_sig:
+            if "eeg" in reads[src[k]]:
+                for q in q_eeg:
+                    src.append(q); tgt.append(base + k); order.append(2)
+            if "gsr" in reads[src[k]]:
+                for q in q_gsr:
+                    src.append(q); tgt.append(base + k); order.append(2)
+    topo = NNTopology(Pn, H, 2, src, tgt, order)
+    mask = np.zeros((len(feats) + nq, Pn, 3))
+    r = 0
+    for s in range(n_sig):
+        if kind[s] == "regle":
+            cols = [feats.index(x.strip()) for f, _ in rules[r][0] for x in f.split(" - ")]
+            r += 1
+        else:
+            cols = np.flatnonzero(np.isin(sens, list(reads[s])))
+        mask[cols, s] = 1
+    mask[len(feats) + np.arange(len(QUALITY_FEATURES))[:, None], q_eeg] = 1
+    mask[len(feats) + len(QUALITY_FEATURES) + np.arange(2)[:, None], q_gsr] = 1
+    return topo, mask.reshape(len(feats) + nq, -1), {"rule_premises": [s for s in range(n_sig) if kind[s] == "regle"],
+                                                    "rule_rel": rule_rel, "q_eeg": q_eeg, "q_gsr": q_gsr}
+
+
+# Une règle devient une prémisse : I ≈ σ(2k·marge), marge = moyenne des distances signées au seuil
+# (« A - B » : différence des deux variables). La relation règle -> classe attaquée part de w = 0,3.
+def nn_init_rules(net, rules: list, info: dict, k: float = 2.0) -> None:
+    feats = NN_FEATURES
+    W = net.Wenc.reshape(net.d, net.t.P, 3)
+    b = net.benc.reshape(net.t.P, 3)
+    for (terms, s, _), p, rel in zip(rules, info["rule_premises"], info["rule_rel"]):
+        W[:, p, :] = 0.0
+        b[p, :] = 0.0
+        for f, si in terms:
+            sign = 1.0 if si == "haut" else -1.0
+            parts = [x.strip() for x in f.split(" - ")]
+            for x, c in zip(parts, (1.0, -1.0)):
+                W[feats.index(x), p, 0] += k * sign * c / len(terms)
+                W[feats.index(x), p, 1] -= k * sign * c / len(terms)
+        b[p, 0], b[p, 1] = -k * s, k * s
+        net.omega[rel] = np.log(.3 / .7)
+
+
+_NN_STATE: dict = {}
+
+
+def nn_subject_auc(score, y, people, idx) -> tuple[float, dict]:
+    per = {}
+    for p in np.unique(people[idx]):
+        m = idx[people[idx] == p]
+        m = m[np.isfinite(y[m]) & np.isfinite(score[m])]
+        if len(m) and 0 < y[m].sum() < len(m):
+            per[p] = auc_score(y[m] == 1, score[m])
+    return (float(np.mean(list(per.values()))) if per else .5), per
+
+
+# Une tâche = (cible, découpe, modèle, graine) : entraîne un réseau, renvoie ses scores de test.
+def _nn_task(task: tuple) -> dict | None:
+    target, split, model, seed = task
+    S = _NN_STATE
+    if time.monotonic() > S["deadline"]:
+        return None
+    y, people = S["y"][target], S["people"]
+    tr, va, te = S["splits"][split][target]
+    mu, sd = np.nanmean(S["Q"][tr], axis=0), np.nanstd(S["Q"][tr], axis=0)
+    Xq = np.clip(np.nan_to_num((S["Q"] - mu) / np.where(sd > 1e-9, sd, 1.0)), -5, 5)
+    rules, info, mask = [], {}, None
+    if model == "generique":
+        X = S["X"]
+        topo = nn_build_topology(P=12, H=4, C=2, seed=seed)
+    else:
+        X = np.column_stack([S["X"], Xq])
+        rules = NN_AGENT_RULES.get(target, []) if model == "regles" else []
+        topo, mask, info = nn_structured(0 if model == "capteurs" else NN_MIXED, rules)
+    net = NoesisNet(X.shape[1], topo, K=25, seed=seed)
+    if mask is not None:
+        net.Wenc *= mask
+    if rules:
+        nn_init_rules(net, rules, info)
+    opt = NNAdam(net.params(), lr=0.02)
+    rng = np.random.default_rng(seed)
+    Y2 = np.column_stack([y, 1 - y])
+    best, state, wait, hist = -1.0, None, 0, []
+    for _ in range(NN_EPOCHS):
+        perm = rng.permutation(tr)
+        for i in range(0, len(perm), 128):
+            b = perm[i:i + 128]
+            _, g = net.loss_and_grad(X[b], Y2[b])
+            if mask is not None:
+                g["Wenc"] *= mask
+            opt.step(net.params(), g)
+        s = net.scores(X[va])
+        a, _ = nn_subject_auc(np.r_[s[:, 0] - s[:, 1]], y[va], people[va], np.arange(len(va)))
+        hist.append(round(a, 4))
+        if a > best:
+            best, wait = a, 0
+            state = {k: v.copy() for k, v in net.params().items()}
+        else:
+            wait += 1
+        if wait >= 5 or time.monotonic() > S["deadline"]:
+            break
+    for k, v in state.items():
+        net.params()[k][...] = v
+    s = net.scores(X[te])
+    out = {"task": task, "score": s[:, 0] - s[:, 1], "epochs": len(hist), "val_auc": round(best, 4)}
+    if seed % 1000 == 0 and model != "generique":      # ce que le réseau a appris (première graine)
+        w, meta = net.w, topo.order == 2
+        st = {"relations": int(topo.E), "actives_w>0.5": int((w > .5).sum()),
+              "rayon_spectral": round(net.spectral_radius(), 3),
+              "meta_qualite_eeg_max": round(float(w[meta & np.isin(topo.src, info["q_eeg"])].max()), 3),
+              "meta_qualite_gsr_max": round(float(w[meta & np.isin(topo.src, info["q_gsr"])].max()), 3)}
+        if rules:
+            st["poids_des_regles"] = [
+                {"regle": " ET ".join(f"{f} {si}" for f, si in t_) + f" -> {target} {c_}", "seuil": s_,
+                 "w_initial": .3, "w_appris": round(float(w[r]), 3)}
+                for (t_, s_, c_), r in zip(rules, info["rule_rel"])]
+        out["structure"] = st
+    return out
+
+
+# Rôle : étape R complète. (1) Validation croisée à 4 plis par participant sur `rated` (mêmes plis que H4) ;
+# (2) test EXTERNE : entraînement sur tous les participants de `rated`, test sur `rated_dev`, jamais vus.
+# Dans chaque découpe, 15 % des sujets d'entraînement servent à l'arrêt précoce. Entrées : variables en z
+# robuste par personne (sans label) ; qualité standardisée sur l'entraînement, lue par les seules prémisses
+# de qualité. Comparateur : ridge sur les mêmes variables.
+def noesisnet_experiment(rated: list[dict], rated_dev: list[dict], ndir: Path, deadline: float) -> dict:
+    t0 = time.monotonic()
+    ndir.mkdir(parents=True, exist_ok=True)
+    rows = list(rated) + list(rated_dev)
+    n_conf = len(rated)
+    people = np.asarray([str(r["participant"]) for r in rows])
+    if len(set(people[:n_conf])) < 8:
+        return {"status": "TOO_FEW_PARTICIPANTS"}
+    table = pd.DataFrame(rows)
+    num = lambda cols: table.reindex(columns=cols).apply(pd.to_numeric, errors="coerce").to_numpy(float)
+    raw = num(NN_FEATURES)
+    X = np.zeros_like(raw)
+    for p in np.unique(people):
+        ix = people == p
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            med = np.nanmedian(raw[ix], axis=0)
+            mad = 1.4826 * np.nanmedian(np.abs(raw[ix] - med), axis=0)
+        X[ix] = (raw[ix] - med) / np.where(mad > 1e-12, mad, np.nan)
+    X = np.clip(np.nan_to_num(X), -5, 5)
+    gsd = num(["gsr_std_us"])[:, 0]
+    Q = np.column_stack([num(QUALITY_FEATURES), (~(gsd >= 1e-3)).astype(float),
+                         np.log10(np.clip(np.nan_to_num(gsd, nan=1e-6), 1e-6, None))])
+    y = {}
+    for t in ("valence", "arousal"):
+        v = num([f"rating_{t}"])[:, 0]
+        y[t] = np.where(v > VALENCE_MIDPOINT, 1.0, np.where(v < VALENCE_MIDPOINT, 0.0, np.nan))
+    conf = np.arange(n_conf)
+    folds = participant_folds(rows[:n_conf])
+    cuts = [(f"pli{k}", tr, te) for k, (tr, te) in enumerate(folds)]
+    if rated_dev:
+        cuts.append(("externe", conf, np.arange(n_conf, len(rows))))
+    splits = {}
+    for name, tr, te in cuts:
+        trp = np.random.default_rng(SEED + 300 + len(splits)).permutation(sorted(set(people[tr])))
+        vap = set(trp[: max(2, int(round(.15 * len(trp))))])
+        splits[name] = {t: (np.asarray([i for i in tr if people[i] not in vap and np.isfinite(y[t][i])]),
+                            np.asarray([i for i in tr if people[i] in vap and np.isfinite(y[t][i])]),
+                            np.asarray([i for i in te if np.isfinite(y[t][i])])) for t in y}
+    _NN_STATE.update({"X": X, "Q": Q, "y": y, "people": people, "splits": splits, "deadline": deadline})
+    tasks = [(t, name, m, 1000 * k + g) for g in range(NN_SEEDS) for m in NN_MODELS for t in y
+             for k, name in enumerate(splits) if not (m == "regles" and not NN_AGENT_RULES.get(t))]
+    workers = permutation_workers()
+    print(f"[NOESIS-NET] {n_conf} essais ({len(set(people[:n_conf]))} participants) + {len(rows) - n_conf} essais externes "
+          f"({len(set(people[n_conf:]))} participants), {len(NN_FEATURES)} variables, {len(tasks)} entraînements, "
+          f"{min(workers, len(tasks))} processus", flush=True)
+    done = [d for d in parallel_map(_nn_task, tasks, workers) if d is not None]
+    scores = {t: {m: np.full(len(rows), np.nan) for m in ["ridge", *NN_MODELS]} for t in y}
+    counts = {t: {m: np.zeros(len(rows)) for m in NN_MODELS} for t in y}
+    structure = {}
+    for d in done:
+        t, name, m, seed = d["task"]
+        te = splits[name][t][2]
+        scores[t][m][te] = np.nan_to_num(scores[t][m][te]) + d["score"]
+        counts[t][m][te] += 1
+        if "structure" in d:
+            structure.setdefault(t, {}).setdefault(m, {})[name] = {**d["structure"], "epochs": d["epochs"], "val_auc": d["val_auc"]}
+    results = {}
+    for t in y:
+        for m in NN_MODELS:
+            ok = counts[t][m] > 0
+            scores[t][m][ok] /= counts[t][m][ok]
+        for name in splits:
+            tr, va, te = splits[name][t]
+            fit = np.r_[tr, va]
+            s, labs = ridge_arrays(X[fit], ["high" if v else "low" for v in y[t][fit]], X[te], 64.0)
+            scores[t]["ridge"][te] = s[:, labs.index("high")]
+        results[t] = {}
+        for zone, idx in (("validation_croisee", conf), ("test_externe", np.arange(n_conf, len(rows)))):
+            if not len(idx):
+                continue
+            per = {m: nn_subject_auc(sc, y[t], people, idx)[1] for m, sc in scores[t].items()}
+            res = {}
+            for m, pm in per.items():
+                if not pm:
+                    continue
+                v = np.asarray(list(pm.values()))
+                res[m] = {"auc": round(float(v.mean()), 4), "ic95": bootstrap_ci(v), "subjects": len(v),
+                          "entrainements": int(sum(d["task"][0] == t and d["task"][2] == m for d in done)) if m != "ridge" else None}
+                common = sorted(set(pm) & set(per["ridge"]))
+                if m != "ridge" and common:
+                    dd = np.asarray([pm[p] - per["ridge"][p] for p in common])
+                    res[m]["moins_ridge"] = {"moyenne": round(float(dd.mean()), 4), "ic95": bootstrap_ci(dd)}
+            results[t][zone] = res
+            print(f"[NOESIS-NET {t}] {zone} : " + ", ".join(f"{m} {v['auc']:.3f}" for m, v in res.items()), flush=True)
+    pd.DataFrame({"participant": people, "recording": [r.get("recording") for r in rows],
+                  "marker": [r.get("marker") for r in rows], "zone": np.where(np.arange(len(rows)) < n_conf, "confirmation", "dev"),
+                  **{f"y_{t}": y[t] for t in y},
+                  **{f"{m}_{t}": sc for t in y for m, sc in scores[t].items()}}).to_csv(ndir / "predictions.tsv", sep="\t", index=False)
+    report = _json_safe({
+        "status": "EXPLORATORY", "trials": n_conf, "participants": len(set(people[:n_conf])),
+        "external_trials": len(rows) - n_conf, "external_participants": len(set(people[n_conf:])),
+        "features": len(NN_FEATURES), "models": NN_MODELS, "seeds": NN_SEEDS, "max_epochs": NN_EPOCHS,
+        "trainings_done": len(done), "trainings_planned": len(tasks), "results": results, "structure": structure,
+        "seconds": round(time.monotonic() - t0, 1),
+        "caveat": ("exploratoire : le jeu de confirmation a déjà servi ; les règles de l'agent viennent de ses "
+                   "participants, donc la validation croisée du modèle « regles » est optimiste (test externe = honnête)")})
+    (ndir / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    return report
+
+
+# Auto-test de l'étape R : le port est identique à article/noesis_net.py (si présent), la topologie
+# structurée respecte ses contraintes, une règle initialisée se lit correctement, le réseau apprend.
+def noesisnet_self_test() -> None:
+    rng = np.random.default_rng(SEED)
+    X = rng.normal(size=(40, len(NN_FEATURES)))
+    Y = np.eye(2)[rng.integers(0, 2, 40)]
+    original = Path(__file__).resolve().parent / "article" / "noesis_net.py"
+    if original.is_file():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("noesis_net_original", original)
+        ref = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ref)
+        a = NoesisNet(X.shape[1], nn_build_topology(6, 3, 2, seed=3), K=25, seed=5)
+        b = ref.NoesisNet(X.shape[1], ref.build_topology(6, 3, 2, seed=3), K=25, seed=5)
+        la, ga = a.loss_and_grad(X, Y)
+        lb, gb = b.loss_and_grad(X, Y)
+        assert la == lb and all(np.array_equal(ga[k], gb[k]) for k in ga), "port NOESIS-Net différent de l'original"
+    rules = NN_AGENT_RULES["arousal"]
+    topo, mask, info = nn_structured(NN_MIXED, rules)
+    q = set(info["q_eeg"] + info["q_gsr"])
+    assert all(o == 2 for s, o in zip(topo.src, topo.order) if s in q), "la qualité ne doit agir que par méta-attaque"
+    Xs = np.column_stack([np.zeros((2, len(NN_FEATURES))), np.zeros((2, len(QUALITY_FEATURES) + 2))])
+    Xs[0, NN_FEATURES.index("gsr_phasic_us_s_late")] = 3.0           # règle 0 vraie pour l'essai 0 seulement
+    net = NoesisNet(Xs.shape[1], topo, K=25, seed=1)
+    net.Wenc *= mask
+    nn_init_rules(net, rules, info)
+    p = net.encode(Xs)[:, info["rule_premises"][0], 0]
+    assert p[0] > .9 and p[1] < .1, "prémisse de règle mal initialisée"
+    Xl = rng.normal(size=(600, 6))
+    yl = (Xl[:, 0] - Xl[:, 1] > 0).astype(float)
+    net = NoesisNet(6, nn_build_topology(6, 3, 2, seed=1), K=25, seed=1)
+    opt = NNAdam(net.params(), lr=0.02)
+    for _ in range(15):
+        for i in range(0, 400, 64):
+            _, g = net.loss_and_grad(Xl[i:i + 64], np.column_stack([yl, 1 - yl])[i:i + 64])
+            opt.step(net.params(), g)
+    s = net.scores(Xl[400:])
+    auc = auc_score(yl[400:] == 1, s[:, 0] - s[:, 1])
+    assert auc > .9 and net.spectral_radius() < 1, f"NOESIS-Net synthétique : AUC {auc}"
+    print(f"NOESIS-NET SELF-TEST OK : port {'identique à article/noesis_net.py' if original.is_file() else 'non comparé (original absent)'}, "
+          f"qualité en méta-attaque seule, règle initialisée, apprentissage (AUC {auc:.3f}).")
+
+
 # Auto-test de l'étape N sur données synthétiques (CPU, quelques secondes) :
 # alignement euclidien, z-score par sujet, poids des arguments, sape NOESIS,
 # puis la chaîne complète doit apprendre un signal alpha lié au label malgré
@@ -3844,7 +4403,7 @@ def neural_self_test() -> None:
 # (deux notes par essai) et de la tâche artefact, puis une analyse complète par
 # cible de TARGETS (valence, puis arousal), le budget de temps étant partagé.
 def process(data_dir: Path, out_dir: Path) -> None:
-    global TARGET, BINARY, PERM_DEADLINE
+    global TARGET, BINARY, PERM_DEADLINE, SUBSET, NEURAL
     data_dir = Path(data_dir)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3961,6 +4520,27 @@ def process(data_dir: Path, out_dir: Path) -> None:
             trace.extend(target_trace)
         lap(f"analysis_{target}")
     PERM_DEADLINE = None
+    if NOESISNET and len({r["participant"] for r in rated}) >= 8:
+        # Étape R (NOESIS-Net, numpy, processus fork : AVANT tout import de torch). Quand le job lit la
+        # confirmation, les participants de développement sont extraits à part pour le test externe.
+        rated_dev = []
+        if SUBSET == "confirmation":
+            saved = SUBSET, NEURAL
+            SUBSET, NEURAL = "dev", False
+            try:
+                rated_dev = collect_labeled(data_dir, labels)
+            except (OSError, ValueError) as exc:
+                print(f"[NOESIS-NET] participants de développement non lus : {exc!r}", flush=True)
+            finally:
+                SUBSET, NEURAL = saved
+            lap("extraction_dev")
+        try:
+            report["noesis_net"] = noesisnet_experiment(rated, rated_dev, out_dir / "noesis_net",
+                                                        time.monotonic() + NN_BUDGET_S)
+        except (ValueError, RuntimeError, KeyError, IndexError, np.linalg.LinAlgError) as exc:
+            report["noesis_net"] = {"status": "FAILED", "reason": repr(exc)}
+            print(f"[NOESIS-NET] échec : {exc!r}", flush=True)
+        lap("noesis_net")
     if neural_on:
         # Référence N-B : AUC par sujet du ridge multi officiel de H4 (mêmes plis).
         h4 = {t: {p: v["auc"] for p, v in e.get("per_subject", {}).get("multi", {}).items()}
@@ -4241,5 +4821,6 @@ if __name__ == "__main__":
     if arguments.self_test:
         self_test()
         neural_self_test()
+        noesisnet_self_test()
     else:
         process(arguments.data, arguments.out)
