@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "target": "emotion",
+  "source": "PREPROCESSED",
+  "subset": "all",
+  "max_participants": 0,
+  "max_trials": 0,
+  "seed": 2026,
+  "workers": 4,
+  "budget_seconds": 3300,
+  "features": {
+    "eeg": true, "physio": true, "pupil": true, "spatial": true,
+    "windows": [[1,5],[5,9]], "sampling_hz": 128, "max_bad_fraction": 0.5
+  },
+  "rules": {
+    "trees": 48, "max_depth": 3, "min_support": 20, "min_subjects": 5,
+    "min_lift": 1.15, "min_subject_fraction": 0.55,
+    "rules_per_class": 4, "max_candidates_per_class": 32,
+    "exception_depth": 3, "max_preferences": 64
+  },
+  "evaluation": {
+    "folds": 4, "ridge_alphas": [8,32,128,512], "bootstrap": 1000, "permutations": 0
+  }
+}

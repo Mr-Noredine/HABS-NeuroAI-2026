@@ -4,6 +4,26 @@
 
 Université Paris-Saclay · 2–30 November 2026 · [hackathon.habs.ai](https://hackathon.habs.ai/)
 
+La version principale est maintenant le pipeline modulaire **HABS v3** :
+extraction temporelle PREPROCESSED, ridge EEG/multimodal, règles apprises,
+exceptions et point fixe NOESIS. Le profil GPU lit tous les participants et
+essais admissibles et vise les douze émotions. Configuration :
+[`configs/full_clean.json`](configs/full_clean.json) ; architecture et limites :
+[`docs/architecture/HABS_V3.md`](docs/architecture/HABS_V3.md).
+
+```bash
+python process.py --data sample --out out/sample_v3
+python process.py --data data --out out/v3 --config configs/full_clean.json
+python process.py --legacy --data data --out out/historical
+python -m unittest discover -s tests -q
+```
+
+Le workflow **HABS** vérifie les tests et l'archive du commit sur le sample avant
+de soumettre. Lancement GPU manuel, ou push sur `main` d'un commit dont le
+message commence explicitement par `HABS RUN: `. Les autres pushes ne lancent
+que les vérifications. Les graphes et résultats de chaque pli, ainsi que le
+graphe final de déploiement, sont conservés dans le répertoire de sortie HABS.
+
 You write `process.py`. Run it on your own machine against data you download, or
 send it to one of our H100s when you want one. **The GPU is optional** — a lot of
 good work in this hackathon will never need it.
@@ -72,6 +92,10 @@ def process(data_dir: Path, out_dir: Path) -> None:
 We call it once. `data_dir` is the dataset root, read-only and identical for every
 team. Everything you write into `out_dir` is kept and is yours.
 
+`process.py` délègue au paquet [`habs/`](habs) ; les anciens protocoles restent
+dans [`experiments/legacy.py`](experiments/legacy.py), avec leurs anciens arguments.
+Tous ces fichiers doivent être commités pour être inclus dans la soumission.
+
 Put dependencies in [`requirements.txt`](requirements.txt) — CUDA and PyTorch are
 already in the image. For examples and setup instructions, see the
 [starting notebooks](starting_notebooks/README.md).
@@ -94,8 +118,9 @@ Same contract, no queue. Worth doing before every submission.
 Only if your work needs one: heavy training, or the whole 385 GB at once. Everything
 else belongs on your own machine, where the loop is faster anyway.
 
-**Actions** → **HABS** → **Run workflow**. That is the submission — pushing does not
-spend GPU time, so commit as often as you like. Jobs share a pool of H100s with every
+**Actions** → **HABS** → **Run workflow**. Une soumission peut aussi être demandée
+par le préfixe explicite `HABS RUN: ` du message d'un commit poussé sur `main`.
+Jobs share a pool of H100s with every
 other team.
 
 |   |   |   |

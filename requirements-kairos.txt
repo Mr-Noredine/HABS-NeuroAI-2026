@@ -1,0 +1,5 @@
+# Environnement séparé du job EEG : aucun modèle local, CUDA ou PyTorch requis.
+-r requirements.txt
+google-genai==3.0.0
+datasets>=3.3,<5
+matplotlib>=3.9,<4
