@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 import process
-from gates.extract import gsr_to_uS, blink_burst
+from gates.extract import gsr_to_uS, blink_burst, rmssd, resp_features, band_powers, eeg_features
 
 
 class GatesTests(unittest.TestCase):
@@ -21,6 +21,23 @@ class GatesTests(unittest.TestCase):
         self.assertEqual(blink_burst(np.array([1.0, 1.5, 2.2, 8.0]), 0.0), (4, 1))   # 3 blinks within 3 s
         self.assertEqual(blink_burst(np.array([1.0, 5.0, 9.0]), 0.0), (3, 0))
         self.assertEqual(blink_burst(np.array([20.0]), 0.0), (0, 0))
+
+    def test_rmssd(self):
+        beats = np.cumsum([0.0] + [0.8, 0.9] * 6)                              # alternating R-R 0.8 / 0.9 s -> successive differences 0.1 s
+        self.assertAlmostEqual(rmssd(beats, 0.0), 100.0, delta=1.0)
+        self.assertTrue(np.isnan(rmssd(np.array([0.0, 1.0, 2.0]), 0.0)))      # too few beats
+
+    def test_resp_features(self):
+        rate, cv = resp_features(np.arange(0.0, 20.0, 4.0), 0.0, 20.0)         # a breath every 4 s
+        self.assertAlmostEqual(rate, 15.0, delta=0.01); self.assertAlmostEqual(cv, 0.0, delta=1e-9)
+        self.assertTrue(np.isnan(resp_features(np.array([1.0, 9.0]), 0.0, 20.0)[0]))
+
+    def test_band_powers_and_blink_masking(self):
+        t = np.arange(1000) / 1000.0; epochs = np.stack([10 * np.sin(2 * np.pi * 10 * t)] * 5)          # 10 Hz = alpha
+        p = band_powers(epochs); self.assertEqual(max(p, key=p.get), "alpha")
+        x = {c: np.tile(10 * np.sin(2 * np.pi * 10 * t), 12) for c in ("F3", "F4", "Fz", "C3", "C4", "Pz", "P3", "P4", "O1", "O2", "POz")}
+        f = eeg_features(x, 0.0, None); self.assertGreater(f["eeg_occipital_alpha"], f["eeg_occipital_beta"]); self.assertAlmostEqual(f["eeg_faa"], 0.0, delta=1e-6)
+        self.assertEqual(eeg_features(x, 0.0, np.arange(0.5, 10.5, 1.0)), {})                               # a blink in (almost) every epoch -> too few clean epochs
 
     def test_job_switch_never_applies_to_the_sample(self):
         with tempfile.TemporaryDirectory() as t:
