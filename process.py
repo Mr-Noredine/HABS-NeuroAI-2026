@@ -16,7 +16,23 @@ for _variable in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NU
     os.environ.setdefault(_variable,'1')
 
 
+def _job_config(data_dir):
+    """Alternative job selected by job.json at the repo root (see docs/GATES_JOB.md).  It applies ONLY to the full dataset (more than one participant),
+    never to the one-participant sample used by scripts/verify_submission.py, so the default v3 pipeline and its preflight are untouched."""
+    import json
+    f = Path(__file__).with_name('job.json')
+    if not f.is_file(): return None
+    cfg = json.loads(f.read_text(encoding='utf-8')); root = Path(data_dir) / 'PREPROCESSED'
+    n = len(list(root.glob('P*'))) if root.is_dir() else 0
+    return cfg if cfg.get('job') == 'gates' and n > 1 else None
+
+
 def process(data_dir: Path, out_dir: Path) -> None:
+    cfg = _job_config(data_dir)
+    if cfg:
+        from gates.extract import run as run_gates
+        run_gates(Path(data_dir), Path(out_dir), workers=cfg.get('workers'), shard=cfg.get('shard', '0/1'), budget_min=cfg.get('budget_min', 50))
+        return
     from habs.pipeline import process as run
     run(Path(data_dir),Path(out_dir))
 
