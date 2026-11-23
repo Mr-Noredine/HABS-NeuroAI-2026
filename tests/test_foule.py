@@ -1,0 +1,145 @@
+"""Étape F (foule physiologique) : contrats sur données synthétiques, sans réseau ni GPU."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from experiments import foule as F
+from experiments import legacy as L
+
+SAFE = {"eeg_bad_channel_fraction": 0.0, "eeg_flat_channel_fraction": 0.0, "ecg_bpm": 70.0,
+        "gsr_std_us": .1, "gsr_median_us": 2.0, "resp_std": 1.0}
+
+
+def synthetic(n_people=30, n_themes=12, seed=0, tensors=False):
+    """La note suit la vidéo ; chaque corps en porte une trace faible et bruitée."""
+    rng = np.random.default_rng(seed)
+    videos = [f"theme{k}_{j}.mp4" for k in range(n_themes) for j in (1, 2, 3)]
+    mu = {v: rng.normal() for v in videos}
+    signal = [c for c in L.NN_FEATURES if c not in SAFE][:6]
+    rows, tens, order = [], [], {}
+    for p in range(n_people):
+        pid = f"P{p + 100:03d}"
+        for k, v in enumerate(rng.permutation(videos)):
+            feats = {c: float(rng.normal()) for c in L.TABLE_FEATURES}
+            feats.update(SAFE)
+            for c in signal:
+                feats[c] += .5 * mu[v]
+            val = float(np.clip(5 + 2 * mu[v] + rng.normal(0, .7), 1, 9))
+            aro = float(np.clip(5 - 1.5 * mu[v] + rng.normal(0, .7), 1, 9))
+            rows.append({"participant": pid, "recording": f"{pid}_day-2_task-emotion-video_multimodal",
+                         "marker": 10000 + k, "video": v, "label": "high" if val > 5 else "low",
+                         "rating_valence": val if val != 5 else 5.01, "rating_arousal": aro if aro != 5 else 5.01,
+                         **feats})
+            order[(pid, 2, v)] = float(k + 1)
+            if tensors:
+                eeg = rng.normal(0, 1, (4, L.NEURAL_FS * L.NEURAL_SECONDS)).astype(np.float32)
+                eeg[0] += .5 * mu[v] * np.sin(np.linspace(0, 60, eeg.shape[1]))
+                tens.append({"names": ("C3", "C4", "Pz", "Oz"), "eeg": eeg.astype(np.float16),
+                             "physio": rng.normal(0, 1, (4, L.PHYSIO_FS * L.NEURAL_SECONDS)).astype(np.float32)})
+    theme = {v: v.rsplit("_", 1)[0] for v in videos}
+    return rows, (tens if tensors else None), theme, order
+
+
+class FouleTests(unittest.TestCase):
+    def setUp(self):
+        self._splits = F.THEME_SPLITS
+        F.THEME_SPLITS = 1
+
+    def tearDown(self):
+        F.THEME_SPLITS = self._splits
+
+    def test_crowd_uses_other_people_only(self):
+        vid = np.array(["a", "a", "a", "b", "a"])
+        people = np.array(["1", "2", "3", "1", "1"])
+        score = np.array([1., 2., 3., 10., 100.])
+        m, c = F.crowd(score, vid, people, np.ones(5, bool), np.array([0, 1, 3]))
+        self.assertAlmostEqual(m[0], 2.5)          # ni l'essai lui-même ni l'autre essai de la personne 1
+        self.assertEqual(c[0], 2)
+        self.assertAlmostEqual(m[1], (1 + 3 + 100) / 3)
+        self.assertTrue(np.isnan(m[2]) and c[2] == 0)
+
+    def test_theme_groups_keep_siblings_and_mask(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "labels.csv"
+            pd.DataFrame({"participant_id": ["P1", "P1", "P2", "P2"], "day": [1, 1, 2, 2],
+                          "video": ["acc_1.mp4", "acc_2.mp4", "acc_3.mp4", "dog_1.mp4"],
+                          "video_theme": ["accidents", "TESTSUBJECT", "accidents", "animals"],
+                          "video_presentation_order": [1, 2, "TESTSUBJECT", 1]}).to_csv(path, index=False)
+            theme, order = F.label_maps(path)
+        self.assertEqual({theme[v] for v in ("acc_1.mp4", "acc_2.mp4", "acc_3.mp4")}, {"acc"})
+        self.assertEqual(order, {("P1", 1, "acc_1.mp4"): 1.0, ("P1", 1, "acc_2.mp4"): 2.0,
+                                 ("P2", 2, "dog_1.mp4"): 1.0})
+        vid = np.array([f"t{k}_{j}.mp4" for k in range(20) for j in (1, 2, 3)])
+        g = F.theme_groups(vid, {}, 7)
+        for k in range(20):
+            self.assertEqual(len(set(g[k * 3:k * 3 + 3])), 1)
+        self.assertEqual(set(g), set(range(F.THEME_GROUPS)))
+
+    def test_end_to_end_crowd_beats_self_and_is_written(self):
+        rows, _, theme, order = synthetic()
+        with tempfile.TemporaryDirectory() as tmp:
+            res = F.foule_experiment(rows, None, theme, order, Path(tmp), 1e18)
+            saved = json.loads((Path(tmp) / "metrics.json").read_text())
+            pred = pd.read_csv(Path(tmp) / "predictions.tsv", sep="\t")
+            self.assertTrue((Path(tmp) / "reasoning_foule_valence.jsonl").is_file())
+        self.assertTrue(res["critere_principal"]["atteint"], res["critere_principal"])
+        self.assertEqual(saved["critere"]["principal"], F.CRITERE["principal"])
+        for t in F.TARGETS:
+            m = saved["tirages"]["0"][t]["modeles"]
+            self.assertGreater(m["noesis_foule"]["auc"], m["noesis_soi"]["auc"])
+            self.assertIn("U_bal", saved["tirages"]["0"][t]["tache_F3"]["noesis_foule"])
+        self.assertEqual(len(pred), len(rows))
+        self.assertTrue((pred.cellule >= 0).any())
+
+    def test_test_participant_labels_never_reach_their_own_scores(self):
+        rows, _, theme, order = synthetic(seed=3)
+        tested = {rows[i]["participant"] for i in L.participant_folds(rows)[0][1]}   # tout le pli 0
+        changed = [dict(r) for r in rows]
+        rng = np.random.default_rng(9)
+        for r in changed:
+            if r["participant"] in tested:
+                r["rating_valence"] = float(rng.choice([1.0, 9.0]))
+                r["rating_arousal"] = float(rng.choice([1.0, 9.0]))
+        with tempfile.TemporaryDirectory() as tmp:
+            F.foule_experiment(rows, None, theme, order, Path(tmp) / "a", 1e18)
+            F.foule_experiment(changed, None, theme, order, Path(tmp) / "b", 1e18)
+            a = pd.read_csv(Path(tmp) / "a" / "predictions.tsv", sep="\t")
+            b = pd.read_csv(Path(tmp) / "b" / "predictions.tsv", sep="\t")
+        cols = [c for c in a.columns if c.startswith(("soi_", "foule_", "noesis_", "stack_", "mean_"))]
+        ia, ib = a[a.participant.isin(tested)], b[b.participant.isin(tested)]
+        self.assertTrue(len(cols) > 10 and len(ia) > 0)
+        for c in cols:
+            np.testing.assert_allclose(ia[c].to_numpy(float), ib[c].to_numpy(float), equal_nan=True, err_msg=c)
+
+    def test_small_crowd_is_sapped(self):
+        rows, _, theme, order = synthetic(n_people=8, n_themes=8)
+        with tempfile.TemporaryDirectory() as tmp:
+            res = F.foule_experiment(rows, None, theme, order, Path(tmp), 1e18)
+        self.assertEqual(res["tirages"]["0"]["valence"]["sape_foule"], 1.0)     # 7 autres < FOULE_MIN
+
+    def test_process_keeps_v3_on_sample(self):
+        import process
+        self.assertFalse(process._full_dataset(Path(__file__).resolve().parent.parent / "sample"))
+
+    @unittest.skipUnless(__import__("importlib").util.find_spec("torch"), "PyTorch absent")
+    def test_neural_arguments_cpu_smoke(self):
+        rows, tens, theme, order = synthetic(n_people=24, n_themes=8, tensors=True)
+        saved = (L.NEURAL_EPOCHS, F.NEURAL_SEEDS, F.NEURAL_ARGS)
+        L.NEURAL_EPOCHS, F.NEURAL_SEEDS, F.NEURAL_ARGS = 1, 1, ("shallow", "physio_net")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                res = F.foule_experiment(rows, tens, theme, order, Path(tmp), 1e18)
+        finally:
+            L.NEURAL_EPOCHS, F.NEURAL_SEEDS, F.NEURAL_ARGS = saved
+        args = res["tirages"]["0"]["valence"]["arguments"]
+        self.assertIn("soi_shallow", args["soi"])
+        self.assertIn("foule_physio_net", args["foule"])
+        self.assertEqual(res["journal"]["neural"]["status"], {"shallow": "COMPLETE", "physio_net": "COMPLETE"})
+
+
+if __name__ == "__main__":
+    unittest.main()

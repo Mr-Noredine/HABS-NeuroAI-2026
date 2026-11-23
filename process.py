@@ -1,7 +1,9 @@
 """Entrée officielle HABS ; pipeline v3 et accès aux protocoles historiques.
 
-GPU : process(data_dir, out_dir), profil embarqué configs/full_clean.json.
+GPU : process(data_dir, out_dir) ; job choisi par job.json (gates, foule, sinon v3 configs/full_clean.json).
 Local : python process.py --data data --out out/v3 --config configs/full_clean.json
+Étape F (foule) : python process.py --foule --data /data --out out/foule
+  rejeu d'une table : python process.py --foule --table rated_features.tsv --labels labels_train.csv --out out/f
 Historique : python process.py --legacy --data data --out out/h4
 Les anciens flags (cohort304, backprop-graph, resolve-conflicts…) restent valides.
 """
@@ -17,24 +19,39 @@ for _variable in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NU
 
 
 def _job_config(data_dir):
-    """Alternative job selected by job.json at the repo root (see docs/GATES_JOB.md).  It applies ONLY to the full dataset (more than one participant),
-    never to the one-participant sample used by scripts/verify_submission.py, so the default v3 pipeline and its preflight are untouched."""
+    """Job choisi par job.json à la racine (docs/GATES_JOB.md) : "gates" (job du coéquipier),
+    "foule" (étape F, experiments/foule.py) ou autre valeur / pas de fichier = pipeline v3.
+    Ne s'applique qu'au jeu complet (plus d'un participant), jamais au sample du preflight."""
     import json
     f = Path(__file__).with_name('job.json')
     if not f.is_file(): return None
     cfg = json.loads(f.read_text(encoding='utf-8')); root = Path(data_dir) / 'PREPROCESSED'
     n = len(list(root.glob('P*'))) if root.is_dir() else 0
-    return cfg if cfg.get('job') == 'gates' and n > 1 else None
+    return cfg if cfg.get('job') in ('gates', 'foule') and n > 1 else None
+
+
+def _full_dataset(data_dir: Path) -> bool:
+    """Jeu complet = labels présents et ≥ 8 participants avec des BDF emotion-video (pas sample/)."""
+    if not any((data_dir/name).is_file() for name in ('labels_train.csv','labels.csv')):
+        return False
+    people={path.parent.name for path in data_dir.glob('PREPROCESSED/P*/*emotion-video*.bdf')}
+    return len(people)>=8
 
 
 def process(data_dir: Path, out_dir: Path) -> None:
+    data_dir,out_dir=Path(data_dir),Path(out_dir)
     cfg = _job_config(data_dir)
-    if cfg:
+    if cfg and cfg['job'] == 'gates':
         from gates.extract import run as run_gates
-        run_gates(Path(data_dir), Path(out_dir), workers=cfg.get('workers'), shard=cfg.get('shard', '0/1'), budget_min=cfg.get('budget_min', 50))
+        run_gates(data_dir, out_dir, workers=cfg.get('workers'), shard=cfg.get('shard', '0/1'), budget_min=cfg.get('budget_min', 50))
+        return
+    if cfg and cfg['job'] == 'foule' and _full_dataset(data_dir):
+        # Étape F : la foule physiologique comme argument NOESIS (thèmes vidéo jamais vus).
+        from experiments.foule import run as run_foule
+        run_foule(data_dir,out_dir)
         return
     from habs.pipeline import process as run
-    run(Path(data_dir),Path(out_dir))
+    run(data_dir,out_dir)
 
 
 def __getattr__(name):
@@ -46,6 +63,11 @@ def __getattr__(name):
 
 
 def main():
+    if '--foule' in sys.argv[1:]:
+        sys.argv=[arg for arg in sys.argv if arg!='--foule']
+        from experiments import foule
+        foule.main()
+        return
     historical={'--legacy','--self-test','--cohort304','--backprop-graph','--rank-conflicts','--resolve-conflicts'}
     if historical & set(sys.argv[1:]):
         sys.argv=[arg for arg in sys.argv if arg!='--legacy']
