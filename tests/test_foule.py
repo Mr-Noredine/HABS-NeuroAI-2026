@@ -157,6 +157,19 @@ class FouleTests(unittest.TestCase):
         self.assertEqual(f.shape, (16, 2 * len(F.SYNC_BANDS) + 4))
         self.assertGreater(f[:8, 0].mean(), f[8:, 0].mean() + .2)        # ISC large bande
 
+    def test_raw_offset_is_constant_per_subject_cell_and_scored(self):
+        rows, _, theme, order = synthetic(seed=6)
+        with tempfile.TemporaryDirectory() as tmp:
+            res = F.foule_experiment(rows, None, theme, order, Path(tmp), 1e18)
+            pred = pd.read_csv(Path(tmp) / "predictions.tsv", sep="\t")
+        t = pred[pred.cellule >= 0]
+        self.assertTrue((t.groupby(["participant", "cellule"]).decalage_brut_valence.nunique() == 1).all())
+        lam = F.DECAL_LAMBDA
+        np.testing.assert_allclose(t[f"noesis_foule_decal_{lam}_valence"],
+                                   t.noesis_foule_valence + lam * t.decalage_brut_valence)
+        self.assertIn("atteint", res["critere_decal"])
+        self.assertIn(str(lam), res["tirages"]["0"]["arousal"]["decal_contre_base"])
+
     def test_consensus_uses_given_rows_only(self):
         v = np.array(["a", "a", "a", "b"])
         val = np.array([1., 3., 100., 7.])

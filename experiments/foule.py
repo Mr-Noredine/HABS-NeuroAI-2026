@@ -62,6 +62,8 @@ F2 = {
     "spectral": True,           # GPU : arguments DE-ridge et Riemann-ridge (EEG brut), tirage n° 0
     "synchronie": True,         # GPU : synchronie inter-spectateurs (ISC EEG et physio), tirage n° 0
     "poids_nonneg": True,       # poids NOESIS ajustés sous contrainte w >= 0 (et non coupés après coup)
+    "poids_population": "comb", # sujets du pli qui apprennent les poids : comb | hors_fit (es+comb) | tous (fit+es+comb)
+    "decalage_brut": True,      # S2 : niveau d'émotion du groupe de thèmes, en échelle brute (voir DECAL_*)
 }
 # Pénalité L2 des poids NOESIS. Local, 9 arguments : 1 et 10 font pareil (au plus 0,002 d'écart) ;
 # 50 et 200 coûtent. 10 est retenu avant le run, par prudence : le GPU donne ~34 arguments par cellule.
@@ -138,6 +140,46 @@ def spectral_features(tensors: list, people: np.ndarray, vid: np.ndarray | None 
         mad = 1.4826 * np.median(np.abs(de[ix] - med), axis=0)
         de[ix] = (de[ix] - med) / np.where(mad > 1e-9, mad, 1.0)
     return {**out, "de": np.clip(de, -5, 5), "riemann": L.riemann_features(eeg, names, people)}
+
+
+# Étape S2 (2026-11-24, EXPLORATOIRE ; trouvaille du sous-agent expert). Le rang-probit par sujet ET par
+# cellule efface le niveau moyen d'émotion de chaque groupe de thèmes, qui est une information réelle.
+# Décalage = moyenne, sur les essais du sujet dans la cellule, de la moyenne NON pondérée des 4 arguments de
+# foule ridge en échelle brute : notes z-scorées par sujet sur les SEULS essais d'entraînement de la cellule,
+# ridge SANS ordonnée à l'origine, arguments mis à l'échelle (non centrés) dans la cellule. Score final =
+# noesis_foule (probit par cellule) + λ × décalage, sans aucune sélection dans le job.
+# λ = 0,5 est fixé AVANT le run GPU, d'après le rejeu local (ridge seul) sur les 3 tirages :
+#   - avec λ = 0,5, le gain est positif dans les 6 cas tirage × cible ;
+#   - avec λ = 1, il est meilleur sur le tirage 0 mais négatif sur le tirage 2 en valence.
+DECAL_LAMBDA = 0.5
+DECAL_SENSIBILITE = (1.0, 1.5, 2.0)
+CRITERE_DECAL = {
+    "statut": "EXPLORATOIRE",
+    "principal": "noesis_foule_decal_0.5 - noesis_foule > 0, IC 95 % bootstrap par participant excluant 0, "
+                 "valence ET arousal, tirage de thèmes n° 0 (λ = 0,5 fixé avant le run GPU)",
+    "fixe_le": "2026-11-24, avant le run GPU S2",
+}
+
+
+def ridge0(x: np.ndarray, y: np.ndarray, alpha: float):
+    """Ridge SANS ordonnée à l'origine (variables standardisées, cible non centrée) : garde le niveau."""
+    mu, sd = x.mean(0), x.std(0) + 1e-9
+    z = (x - mu) / sd
+    b = np.linalg.solve(z.T @ z + alpha * np.eye(z.shape[1]), z.T @ y)
+    return lambda xn: ((xn - mu) / sd) @ b
+
+
+def raw_offset(x, rating, vid, th, people, ok, held, test) -> np.ndarray:
+    """Décalage brut par (sujet, cellule) pour les essais de test ; ok = essais d'entraînement de la cellule."""
+    zf = pd.Series(rating[ok]).groupby(people[ok]).transform(
+        lambda s_: (s_ - s_.mean()) / (s_.std(ddof=0) + 1e-9)).to_numpy()
+    sc = ridge0(x[ok], zf, ALPHA_ESSAI)(x)
+    dv = pd.DataFrame(x[ok]).assign(v=vid[ok], r=zf).groupby("v").mean()
+    sv = ridge0(dv.drop(columns="r").to_numpy(), dv.r.to_numpy(), ALPHA_VIDEO)(x)
+    z = np.nan_to_num(np.column_stack([crowd(a, grp, people, held, test)[0] for a in (sc, sv) for grp in (vid, th)]))
+    m = (z / (z.std(0) + 1e-9)).mean(1)
+    m = m / (m.std() + 1e-9)
+    return pd.Series(m).groupby(people[test]).transform("mean").to_numpy()
 
 
 def loo_corr(x: np.ndarray) -> np.ndarray:
@@ -373,18 +415,33 @@ def _neural_scores(rows, tensors, people, vid, theme_split, roles, y2, deadline,
     return out
 
 
-def _layers(t, soi, fou, R, cells, nf, n, people, y, reliable, E) -> dict:
+def weight_population(s: dict, held: np.ndarray) -> np.ndarray:
+    """Sujets du pli dont les essais du groupe tenu à part servent à apprendre les poids des AUTRES cellules.
+    Leurs arguments viennent du modèle de leur cellule, qui n'a jamais vu ces thèmes ; les sujets de test n'y
+    sont jamais. « comb » est le choix d'origine (15 % des sujets d'entraînement)."""
+    roles = {"comb": ("comb",), "hors_fit": ("es", "comb"), "tous": ("fit", "es", "comb")}[F2["poids_population"]]
+    return np.concatenate([s[r][held[s[r]]] for r in roles])
+
+
+def _layers(t, soi, fou, R, cells, nf, n, people, y, reliable, E, group=None) -> dict:
     sans = [a for a in soi + fou if not a.endswith("_sync")]
     """Couches NOESIS soi / foule / foule seule, pli par pli sur les arguments de CE pli ; remplit E."""
     layers = {}
     todo = [("soi", soi), ("foule", soi + fou), ("foule_seule", fou)]
     if len(sans) < len(soi + fou):                 # étape S : même couche sans les arguments de synchronie
         todo.append(("foule_sans_sync", sans))
+    if group is not None:                          # ablation : ancienne normalisation, cellules mélangées
+        todo.append(("foule_zmix", soi + fou))
     for name, names in todo:
         merged = {m: np.full(n, np.nan) for m in ("noesis", "stack", "mean")}
         weights, traces = [], []
         for f in range(nf):
-            lay = L.noesis_layer({a: R[t][a][f] for a in names}, names, cells[f], people, y[t], reliable)
+            # Rang-probit par sujet ET par cellule (groupe de thèmes) AVANT la couche : les essais qui
+            # apprennent les poids viennent de 3 cellules, donc de 3 modèles aux échelles différentes ;
+            # les mélanger brouillait surtout les réseaux (job 32715d : poids neuronaux ~0).
+            by_cell = group is not None and name != "foule_zmix"
+            src = {a: (cell_probit(R[t][a][f], people, group) if by_cell else R[t][a][f]) for a in names}
+            lay = L.noesis_layer(src, names, cells[f], people, y[t], reliable)
             for m in merged:
                 ok = np.isfinite(lay[m])
                 merged[m][ok] = lay[m][ok]
@@ -482,16 +539,20 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
             for g in range(THEME_GROUPS):
                 held = tg == g
                 fit = s["fit"][~held[s["fit"]]]
-                comb, test = s["comb"][held[s["comb"]]], s["test"][held[s["test"]]]
-                tgt = np.r_[comb, test]
+                test = s["test"][held[s["test"]]]
+                pop = weight_population(s, held)
+                tgt = np.r_[pop, test]
                 cell[test] = f * THEME_GROUPS + g
-                cells[f].append({"comb": comb, "test": test})
+                cells[f].append({"comb": pop, "test": test})
                 for t in TARGETS:
                     ok = fit[np.isfinite(rz[t][fit])]
                     sc = ridge_fit(x[ok], target_of(t, ok), ALPHA_ESSAI)(x)
                     dv = pd.DataFrame(x[ok]).assign(v=vid[ok], r=rz[t][ok]).groupby("v").mean()
                     sv = ridge_fit(dv.drop(columns="r").to_numpy(), dv.r.to_numpy(), ALPHA_VIDEO)(x)
                     put(t, "soi_ridge", f, tgt, sc[tgt])
+                    if F2.get("decalage_brut") and len(test):
+                        put_test(t, "decalage_brut", test,
+                                 raw_offset(x, rating[t], vid, th, people, ok, held, test))
                     n_view[tgt] = crowd(sc, vid, people, held, tgt)[1]     # sape : spectateurs de la vidéo
                     put_crowds(t, "ridge", f, tgt, sc, held)
                     put_crowds(t, "video", f, tgt, sv, held)
@@ -517,7 +578,7 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                         own = neural[name][f, :, k]
                         for g in range(THEME_GROUPS):
                             held = tg == g
-                            tgt = np.r_[s["comb"][held[s["comb"]]], s["test"][held[s["test"]]]]
+                            tgt = np.r_[weight_population(s, held), s["test"][held[s["test"]]]]
                             put(t, f"soi_{name}", f, tgt, own[tgt])
                             put_crowds(t, name, f, tgt, own, held)
         if split == 0 and spec_x and time.monotonic() < deadline - ANALYSIS_RESERVE_S / 2:
@@ -527,7 +588,7 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                     for g in range(THEME_GROUPS):
                         held = tg == g
                         fit, es = s["fit"][~held[s["fit"]]], s["es"][~held[s["es"]]]
-                        tgt = np.r_[s["comb"][held[s["comb"]]], s["test"][held[s["test"]]]]
+                        tgt = np.r_[weight_population(s, held), s["test"][held[s["test"]]]]
                         for t in TARGETS:
                             ok = fit[np.isfinite(rz[t][fit])]
                             target = np.full(n, np.nan)
@@ -563,10 +624,14 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
             if F2["poids_nonneg"]:
                 L.argument_weights = nonneg_weights
             try:
-                layers = _layers(t, soi, fou, R, cells_layer, nf, n, people, y, reliable, E)
+                layers = _layers(t, soi, fou, R, cells_layer, nf, n, people, y, reliable, E, group=tg)
             finally:
                 L.argument_weights = weight_fn
             P = {k: cell_probit(v, people, cell) for k, v in E.items()}
+            if "decalage_brut" in E:                 # S2 : le décalage garde son échelle (pas de probit)
+                P["decalage_brut"] = E["decalage_brut"]
+                for lam in (DECAL_LAMBDA, *DECAL_SENSIBILITE):
+                    P[f"noesis_foule_decal_{lam}"] = P["noesis_foule"] + lam * E["decalage_brut"]
             per = {k: subject_aucs(v, y[t], people, test_idx) for k, v in P.items()}
             res = {"modeles": {k: summary(per[k], per["noesis_soi"]) for k in per if not k.startswith("courbe_")},
                    "arguments": {"soi": soi, "foule": fou},
@@ -576,6 +641,11 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                                  for k in ("soi", "foule")}}
             if "noesis_foule_sans_sync" in per:     # étape S : apport de la synchronie, apparié par sujet
                 res["sync_contre_sans"] = summary(per["noesis_foule"], per["noesis_foule_sans_sync"])
+            if f"noesis_foule_decal_{DECAL_LAMBDA}" in per:    # S2 : apport du décalage, apparié par sujet
+                res["decal_contre_base"] = {str(lam): summary(per[f"noesis_foule_decal_{lam}"], per["noesis_foule"])
+                                            for lam in (DECAL_LAMBDA, *DECAL_SENSIBILITE)}
+            if "noesis_foule_zmix" in per:          # z par cellule contre cellules mélangées, apparié par sujet
+                res["zcellule_contre_zmix"] = summary(per["noesis_foule"], per["noesis_foule_zmix"])
             if split == 0:
                 res["courbe_taille_foule"] = {str(m): summary(per[f"courbe_{m}"])["auc"] for m in (0, *SIZES)}
                 dev = set(L.DEV_PARTICIPANTS)
@@ -584,7 +654,8 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                     res[f"sous_groupe_{grp}"] = {k: summary(sub(per[k]), sub(per["noesis_soi"]))
                                                  for k in ("noesis_soi", "noesis_foule", "stack_foule")}
                 res["tache_F3"] = {k: f3_task(P[k], rating[t], people, day, order, test_idx)
-                                   for k in ("soi_ridge", "noesis_soi", "foule_ridge", "noesis_foule", "stack_foule")}
+                                   for k in ("soi_ridge", "noesis_soi", "foule_ridge", "noesis_foule", "stack_foule",
+                                             f"noesis_foule_decal_{DECAL_LAMBDA}") if k in P}
                 export[t] = P
                 with (out / f"reasoning_foule_{t}.jsonl").open("w", encoding="utf-8") as fh:
                     for c, i, tr_ in layers["foule"]["traces"]:
@@ -619,6 +690,10 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                              "graine": L.SEED, "variables": len(L.NN_FEATURES), "essais": n,
                              "participants": len(set(people)), "graines": NEURAL_SEEDS, "f2": dict(F2)}
     results["critere_f2"] = CRITERE_F2
+    dec = {t: prim[t].get("decal_contre_base", {}).get(str(DECAL_LAMBDA), {}).get("delta", {}) for t in TARGETS}
+    results["critere_decal"] = {**CRITERE_DECAL, "par_cible": {t: {"delta": d.get("moyenne"), "ic95": d.get("ic95")}
+                                                               for t, d in dec.items()},
+                                "atteint": all(d.get("ic95") and d["ic95"][0] > 0 for d in dec.values())}
     results["critere_sync"] = {**CRITERE_SYNC, "par_cible": {
         t: {"delta": prim[t].get("sync_contre_sans", {}).get("delta", {}).get("moyenne"),
             "ic95": prim[t].get("sync_contre_sans", {}).get("delta", {}).get("ic95")} for t in TARGETS}}
@@ -687,7 +762,7 @@ def main() -> None:
         k, v = kv.split("=")
         if k not in F2:
             ap.error(f"clé F2 inconnue : {k}")
-        F2[k] = v not in ("0", "false", "non")
+        F2[k] = v if k == "poids_population" else v not in ("0", "false", "non")
     if a.table:
         rows = pd.read_csv(a.table, sep="\t", low_memory=False).to_dict("records")
         theme, order = label_maps(a.labels)
