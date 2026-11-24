@@ -134,13 +134,47 @@ class FouleTests(unittest.TestCase):
             res = F.foule_experiment(rows, None, theme, order, Path(tmp), 1e18)
         self.assertIs(L.argument_weights, before)
         fou = res["tirages"]["0"]["valence"]["arguments"]["foule"]
-        self.assertTrue({"foule_ridge", "theme_ridge", "theme_video", "x_foule_ridge", "x_theme_video"} <= set(fou))
+        self.assertTrue({"foule_ridge", "theme_ridge", "theme_video"} <= set(fou))
+        self.assertFalse(any(k.startswith("x_") for k in fou))       # croisés rejetés (F2 honnête)
         self.assertEqual(res["parametres"]["f2"], F.F2)
 
     def test_consensus_uses_given_rows_only(self):
         v = np.array(["a", "a", "a", "b"])
         val = np.array([1., 3., 100., 7.])
         np.testing.assert_allclose(F.consensus(val, v, np.array([0, 1, 3])), [2., 2., 7.])
+
+    def test_held_theme_ratings_never_reach_held_theme_scores(self):
+        """Thèmes jamais vus. Pli 0, groupe de thèmes 0 : on permute les notes de chaque participant
+        non-fit (comb, es, test) sur les vidéos de ce groupe ; la moyenne et l'écart-type du sujet ne
+        changent pas. Les scores de test de la cellule (0, 0) ne doivent pas bouger. Avant le correctif,
+        les poids NOESIS lisaient les notes des sujets comb sur ces mêmes vidéos. Les notes des sujets fit
+        restent intactes : elles entraînent les modèles des autres cellules, sur lesquelles les poids
+        sont appris. C'est un effet de second ordre, sans mémorisation des vidéos testées."""
+        rows, _, theme, order = synthetic(seed=4)
+        vid = np.array([r["video"] for r in rows])
+        g0 = F.theme_groups(vid, theme, L.SEED) == 0
+        changed = [dict(r) for r in rows]
+        rng = np.random.default_rng(2)
+        people = np.array([r["participant"] for r in rows])
+        tr, te = L.participant_folds(rows)[0]
+        fit0 = set(people[L.neural_split(people, tr, te, 0)["fit"]])
+        for p in sorted(set(people) - fit0):
+            ix = np.flatnonzero((people == p) & g0)
+            for t in F.TARGETS:
+                vals = [rows[i][f"rating_{t}"] for i in ix]
+                for i, v in zip(ix, rng.permutation(vals)):
+                    changed[i][f"rating_{t}"] = v
+        with tempfile.TemporaryDirectory() as tmp:
+            F.foule_experiment(rows, None, theme, order, Path(tmp) / "a", 1e18)
+            F.foule_experiment(changed, None, theme, order, Path(tmp) / "b", 1e18)
+            a = pd.read_csv(Path(tmp) / "a" / "predictions.tsv", sep="\t")
+            b = pd.read_csv(Path(tmp) / "b" / "predictions.tsv", sep="\t")
+        keep = a.cellule.to_numpy() == 0                    # pli 0, groupe de thèmes 0
+        cols = [c for c in a.columns if c.startswith(("soi_", "foule_", "theme_", "x_", "noesis_", "stack_", "mean_"))]
+        self.assertTrue(keep.sum() > 0 and len(cols) > 10)
+        for c in cols:
+            np.testing.assert_allclose(a.loc[keep, c].to_numpy(float), b.loc[keep, c].to_numpy(float),
+                                       rtol=1e-6, atol=1e-9, equal_nan=True, err_msg=c)
 
     def test_small_crowd_is_sapped(self):
         rows, _, theme, order = synthetic(n_people=8, n_themes=8)

@@ -57,7 +57,7 @@ CRITERE = {
 F2 = {
     "cible_consensus": False,   # modèles d'essai sur la note moyenne de la vidéo : neutre en local, rejeté
     "foule_theme": True,        # foule élargie aux 3 extraits du thème (tous tenus à part), sans notes
-    "croise": True,             # arguments de foule de l'autre cible (utile seulement avec poids_nonneg)
+    "croise": False,            # arguments de foule de l'autre cible : gain dû à la fuite corrigée, rejeté
     "capteurs_fiables": False,  # foule restreinte aux essais dont le capteur de l'argument est fiable
     "spectral": True,           # GPU : arguments DE-ridge et Riemann-ridge (EEG brut), tirage n° 0
     "poids_nonneg": True,       # poids NOESIS ajustés sous contrainte w >= 0 (et non coupés après coup)
@@ -482,6 +482,12 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
         for i, rel in enumerate(reliable):
             rel["foule"] = bool(np.isfinite(n_view[i]) and n_view[i] >= FOULE_MIN)
         test_idx = np.concatenate([c["test"] for cf in cells for c in cf])
+        # Poids NOESIS d'une cellule (pli f, groupe g) appris sur les sujets comb des AUTRES groupes de
+        # thèmes. Correctif du 2026-11-24 : apprendre sur les comb du même groupe lisait les notes
+        # d'autres personnes sur les vidéos testées. Avec beaucoup d'arguments, la combinaison
+        # mémorisait leur note moyenne (job d32f09 : valence 0,826 annoncée, 0,764 sans cette fuite).
+        cells_layer = [[{"comb": np.concatenate([c["comb"] for h, c in enumerate(cf) if h != g]),
+                         "test": cf[g]["test"]} for g in range(len(cf))] for cf in cells]
         res_split = {}
         for t in TARGETS:
             soi = [k for k in R[t] if k.startswith("soi_")]
@@ -495,7 +501,7 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
             if F2["poids_nonneg"]:
                 L.argument_weights = nonneg_weights
             try:
-                layers = _layers(t, soi, fou, R, cells, nf, n, people, y, reliable, E)
+                layers = _layers(t, soi, fou, R, cells_layer, nf, n, people, y, reliable, E)
             finally:
                 L.argument_weights = weight_fn
             P = {k: cell_probit(v, people, cell) for k, v in E.items()}
