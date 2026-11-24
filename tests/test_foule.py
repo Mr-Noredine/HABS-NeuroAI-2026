@@ -138,6 +138,25 @@ class FouleTests(unittest.TestCase):
         self.assertFalse(any(k.startswith("x_") for k in fou))       # croisés rejetés (F2 honnête)
         self.assertEqual(res["parametres"]["f2"], F.F2)
 
+    def test_loo_corr_and_sync_features(self):
+        rng = np.random.default_rng(0)
+        shared = rng.normal(size=200)
+        x = np.stack([[shared + .5 * rng.normal(size=200)] for _ in range(6)])        # (6, 1, 200)
+        r = F.loo_corr(x)[:, 0]
+        for i in range(6):
+            m = np.delete(x[:, 0], i, axis=0).mean(0)
+            self.assertAlmostEqual(r[i], np.corrcoef(x[i, 0], m)[0, 1], places=6)
+        self.assertTrue(np.isnan(F.loo_corr(x[:2])).all())               # moins de 3 spectateurs
+        # vidéo « synchrone » (composante commune verrouillée) contre vidéo sans composante commune
+        T = L.NEURAL_FS * L.NEURAL_SECONDS
+        s1 = np.sin(np.linspace(0, 80, T))
+        eeg = np.stack([np.stack([s1 + rng.normal(size=T) for _ in range(3)]) for _ in range(8)]
+                       + [rng.normal(size=(3, T)) for _ in range(8)]).astype(np.float32)
+        phys = rng.normal(size=(16, 4, L.PHYSIO_FS * L.NEURAL_SECONDS)).astype(np.float32)
+        f = F.sync_features(eeg, phys, np.array(["sync"] * 8 + ["bruit"] * 8))
+        self.assertEqual(f.shape, (16, 2 * len(F.SYNC_BANDS) + 4))
+        self.assertGreater(f[:8, 0].mean(), f[8:, 0].mean() + .2)        # ISC large bande
+
     def test_consensus_uses_given_rows_only(self):
         v = np.array(["a", "a", "a", "b"])
         val = np.array([1., 3., 100., 7.])
@@ -202,6 +221,9 @@ class FouleTests(unittest.TestCase):
         self.assertEqual(res["journal"]["neural"]["status"], {"shallow": "COMPLETE", "physio_net": "COMPLETE"})
         self.assertIn("soi_riemann", args["soi"])          # F2 : arguments spectraux depuis l'EEG brut
         self.assertIn("theme_de", args["foule"])
+        self.assertIn("theme_sync", args["foule"])         # étape S : synchronie inter-spectateurs
+        self.assertIn("noesis_foule_sans_sync", res["tirages"]["0"]["valence"]["modeles"])
+        self.assertIn("atteint", res["critere_sync"])
 
 
 if __name__ == "__main__":

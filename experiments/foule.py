@@ -60,19 +60,33 @@ F2 = {
     "croise": False,            # arguments de foule de l'autre cible : gain dû à la fuite corrigée, rejeté
     "capteurs_fiables": False,  # foule restreinte aux essais dont le capteur de l'argument est fiable
     "spectral": True,           # GPU : arguments DE-ridge et Riemann-ridge (EEG brut), tirage n° 0
+    "synchronie": True,         # GPU : synchronie inter-spectateurs (ISC EEG et physio), tirage n° 0
     "poids_nonneg": True,       # poids NOESIS ajustés sous contrainte w >= 0 (et non coupés après coup)
 }
 # Pénalité L2 des poids NOESIS. Local, 9 arguments : 1 et 10 font pareil (au plus 0,002 d'écart) ;
 # 50 et 200 coûtent. 10 est retenu avant le run, par prudence : le GPU donne ~34 arguments par cellule.
 NOESIS_L2 = float(__import__("os").environ.get("FOULE_L2", "10"))
-SPECTRAL_GRIDS = {"de": (1.0, 10.0, 100.0, 1000.0), "riemann": (10.0, 100.0, 1000.0, 10000.0)}
+SPECTRAL_GRIDS = {"de": (1.0, 10.0, 100.0, 1000.0), "riemann": (10.0, 100.0, 1000.0, 10000.0),
+                  "sync": (1.0, 10.0, 100.0, 1000.0)}
+# Synchronie (étape S, 2026-11-24) : ce que la foule partage est une réponse VERROUILLÉE sur le film,
+# invisible sur un essai isolé. ISC d'un essai = corrélation de son signal avec la moyenne des AUTRES
+# spectateurs de la vidéo (Hasson 2004 ; Dmochowski 2012 : l'ISC monte sur les scènes émotionnellement
+# intenses). Aucune note n'est lue.
+SYNC_BANDS = {"large": (1.0, 20.0), "theta": (4.0, 8.0), "alpha": (8.0, 13.0), "beta": (13.0, 30.0)}
+SYNC_WIN = 32                       # enveloppe : puissance par fenêtre de 0,25 s à 128 Hz
+CRITERE_SYNC = {
+    "statut": "EXPLORATOIRE",
+    "principal": "noesis_foule - noesis_foule_sans_sync > 0, IC 95 % bootstrap par participant excluant 0, "
+                 "AROUSAL, tirage de thèmes n° 0 (hypothèse : la synchronie indexe l'intensité) ; valence secondaire",
+    "fixe_le": "2026-11-24, avant le run GPU de l'étape S",
+}
 CRITERE_F2 = {
     "statut": "EXPLORATOIRE : mêmes participants que l'étape F",
     "principal": "noesis_foule (F2) - noesis_foule (F, job e3b247) > 0, différence appariée par sujet, "
                  "IC 95 % bootstrap excluant 0, valence ET arousal, tirage de thèmes n° 0",
     "fixe_le": "2026-11-24, avant le run GPU de F2",
 }
-ALL_SOURCES = SOURCES + ("de", "riemann")
+ALL_SOURCES = SOURCES + ("de", "riemann", "sync")
 SENSOR = {s: ("physio",) if s == "physio_net" else ("eeg",) for s in ALL_SOURCES}
 L.NOESIS_ARGS.update({f"soi_{s}": SENSOR[s] for s in ALL_SOURCES})
 for _s in (*ALL_SOURCES, "video"):
@@ -108,16 +122,60 @@ def consensus(value: np.ndarray, vid: np.ndarray, idx: np.ndarray) -> np.ndarray
     return m.reindex(vid[idx]).to_numpy(float)
 
 
-def spectral_features(tensors: list, people: np.ndarray) -> dict:
-    """DE par bande et canal (z robuste par sujet) et espace tangent riemannien recentré par sujet."""
-    _, names, eeg, _ = L.neural_arrays(tensors)
+def spectral_features(tensors: list, people: np.ndarray, vid: np.ndarray | None = None) -> dict:
+    """DE par bande et canal (z robuste par sujet), espace tangent riemannien recentré par sujet et
+    (étape S) synchronie inter-spectateurs ; tensors et vid dans l'ordre des essais."""
+    _, names, eeg, physio = L.neural_arrays(tensors)
+    out = {}
+    if F2.get("synchronie") and vid is not None:
+        out["sync"] = sync_features(L.subject_zscore(eeg, people, (0, 2)), L.subject_zscore(physio, people, (0, 2)), vid)
+    if not F2["spectral"]:
+        return out
     de = L.de_features(eeg)
     for p in np.unique(people):
         ix = people == p
         med = np.median(de[ix], axis=0)
         mad = 1.4826 * np.median(np.abs(de[ix] - med), axis=0)
         de[ix] = (de[ix] - med) / np.where(mad > 1e-9, mad, 1.0)
-    return {"de": np.clip(de, -5, 5), "riemann": L.riemann_features(eeg, names, people)}
+    return {**out, "de": np.clip(de, -5, 5), "riemann": L.riemann_features(eeg, names, people)}
+
+
+def loo_corr(x: np.ndarray) -> np.ndarray:
+    """x (n, k, t) : corrélation de chaque ligne avec la moyenne des n-1 AUTRES, par canal k -> (n, k)."""
+    n = len(x)
+    if n < 3:
+        return np.full(x.shape[:2], np.nan)
+    m = (x.sum(0, keepdims=True) - x) / (n - 1)
+    xc, mc = x - x.mean(-1, keepdims=True), m - m.mean(-1, keepdims=True)
+    den = np.sqrt((xc ** 2).sum(-1) * (mc ** 2).sum(-1))
+    return np.where(den > 1e-12, (xc * mc).sum(-1) / np.maximum(den, 1e-12), np.nan)
+
+
+def sync_features(eeg: np.ndarray, physio: np.ndarray, vid: np.ndarray) -> np.ndarray:
+    """Par essai : ISC EEG (signal filtré et enveloppe, 4 bandes, moyenne des canaux) et ISC physio
+    (FC, GSR, dérivée de la GSR, respiration) avec les autres spectateurs de la même vidéo."""
+    n, t = len(eeg), eeg.shape[2]
+    freqs = np.fft.rfftfreq(t, 1 / L.NEURAL_FS)
+    out = np.full((n, 2 * len(SYNC_BANDS) + 4), np.nan, np.float32)
+    for v in np.unique(vid):
+        ix = np.flatnonzero(vid == v)
+        if len(ix) < 3:
+            continue
+        x = eeg[ix].astype(np.float32)
+        x -= x.mean(-1, keepdims=True)
+        spec = np.fft.rfft(x, axis=-1)
+        for b, (lo, hi) in enumerate(SYNC_BANDS.values()):
+            xb = np.fft.irfft(np.where((freqs >= lo) & (freqs < hi), spec, 0), n=t, axis=-1)
+            with np.errstate(invalid="ignore"):
+                out[ix, b] = np.nanmean(loo_corr(xb), axis=1)
+                env = np.log((xb[..., : t // SYNC_WIN * SYNC_WIN] ** 2).reshape(len(ix), x.shape[1], -1, SYNC_WIN)
+                             .mean(-1) + 1e-6)
+                out[ix, len(SYNC_BANDS) + b] = np.nanmean(loo_corr(env), axis=1)
+        ph = physio[ix][:, :3].astype(np.float32)               # FC, GSR, respiration (pupille exclue)
+        ph = np.concatenate([ph, np.diff(ph[:, 1:2], axis=-1, prepend=ph[:, 1:2, :1])], axis=1)
+        with np.errstate(invalid="ignore"):
+            out[ix, 2 * len(SYNC_BANDS):] = loo_corr(ph)
+    return np.nan_to_num(out)
 
 
 def ridge_selected(x, target, ybin, people, fit, es, grid):
@@ -316,9 +374,13 @@ def _neural_scores(rows, tensors, people, vid, theme_split, roles, y2, deadline,
 
 
 def _layers(t, soi, fou, R, cells, nf, n, people, y, reliable, E) -> dict:
+    sans = [a for a in soi + fou if not a.endswith("_sync")]
     """Couches NOESIS soi / foule / foule seule, pli par pli sur les arguments de CE pli ; remplit E."""
     layers = {}
-    for name, names in (("soi", soi), ("foule", soi + fou), ("foule_seule", fou)):
+    todo = [("soi", soi), ("foule", soi + fou), ("foule_seule", fou)]
+    if len(sans) < len(soi + fou):                 # étape S : même couche sans les arguments de synchronie
+        todo.append(("foule_sans_sync", sans))
+    for name, names in todo:
         merged = {m: np.full(n, np.nan) for m in ("noesis", "stack", "mean")}
         weights, traces = [], []
         for f in range(nf):
@@ -373,9 +435,9 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
     print(f"[FOULE] {n} essais, {len(set(people))} participants, {len(set(vid))} vidéos, "
           f"{len(set(th))} thèmes, F2={F2}", flush=True)
     spec_x = {}
-    if tensors is not None and F2["spectral"]:
+    if tensors is not None and (F2["spectral"] or F2.get("synchronie")):
         try:
-            spec_x = spectral_features(tensors, people)
+            spec_x = spectral_features(tensors, people, vid)
             log["spectral"] = {k: list(v.shape) for k, v in spec_x.items()}
         except Exception as exc:                   # noqa: BLE001 — journalisé, on continue sans
             log["spectral"] = {"status": "FAILED", "reason": repr(exc)}
@@ -512,6 +574,8 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                    "sape_foule": round(float(np.mean([not reliable[i]["foule"] for i in test_idx])), 4),
                    "decisions": {k: decisions(layers[k]["traces"], E[f"stack_{k}"], y[t], test_idx)
                                  for k in ("soi", "foule")}}
+            if "noesis_foule_sans_sync" in per:     # étape S : apport de la synchronie, apparié par sujet
+                res["sync_contre_sans"] = summary(per["noesis_foule"], per["noesis_foule_sans_sync"])
             if split == 0:
                 res["courbe_taille_foule"] = {str(m): summary(per[f"courbe_{m}"])["auc"] for m in (0, *SIZES)}
                 dev = set(L.DEV_PARTICIPANTS)
@@ -555,6 +619,11 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                              "graine": L.SEED, "variables": len(L.NN_FEATURES), "essais": n,
                              "participants": len(set(people)), "graines": NEURAL_SEEDS, "f2": dict(F2)}
     results["critere_f2"] = CRITERE_F2
+    results["critere_sync"] = {**CRITERE_SYNC, "par_cible": {
+        t: {"delta": prim[t].get("sync_contre_sans", {}).get("delta", {}).get("moyenne"),
+            "ic95": prim[t].get("sync_contre_sans", {}).get("delta", {}).get("ic95")} for t in TARGETS}}
+    ci = results["critere_sync"]["par_cible"]["arousal"]["ic95"]
+    results["critere_sync"]["atteint"] = bool(ci and ci[0] > 0)
     results["journal"] = {**log, "secondes": round(time.monotonic() - t0, 1)}
     (out / "metrics.json").write_text(json.dumps(L._json_safe(results), ensure_ascii=False, indent=1,
                                                  allow_nan=False), encoding="utf-8")
