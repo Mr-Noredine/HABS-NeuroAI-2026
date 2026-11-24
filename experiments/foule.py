@@ -36,8 +36,8 @@ FOULE_MIN = 8                     # seuil de sape, fixé a priori (courbe locale
 THEME_GROUPS = 4
 THEME_SPLITS = 3                  # tirages de thèmes ; arguments neuronaux sur le n° 0 seulement
 ALPHA_ESSAI, ALPHA_VIDEO = 300.0, 30.0
-NEURAL_ARGS = ("shallow", "physio_net", "eegnet")      # ordre = priorité sous l'échéance
-NEURAL_SEEDS = 2
+NEURAL_ARGS = ("shallow", "eegnet", "physio_net")      # ordre = priorité sous l'échéance
+NEURAL_SEEDS = 3                  # F2 : le bruit de graine est commun à toute la foule, on le moyenne
 BUDGET_S = 3300.0
 ANALYSIS_RESERVE_S = 600.0        # temps gardé pour la couche NOESIS et l'écriture
 SIZES = (1, 2, 4, 8, 16, 32, 64)
@@ -50,9 +50,34 @@ CRITERE = {
     "metrique": "AUC moyenne par sujet de test, thèmes jamais vus, scores rang-probit par sujet et par cellule",
     "fixe_le": "2026-11-23, avant tout run de ce module",
 }
-L.NOESIS_ARGS.update({f"soi_{s}": ("physio",) if s == "physio_net" else ("eeg",) for s in SOURCES})
-L.NOESIS_ARGS.update({f"foule_{s}": ("foule",) for s in SOURCES})
-L.NOESIS_ARGS["foule_video"] = ("foule",)
+# Étape F2 (2026-11-24, EXPLORATOIRE, après lecture du job e3b247) : chaque amélioration est
+# désactivable pour l'ablation. La courbe de foule plafonne vers 32-64 spectateurs : le bruit
+# individuel est déjà moyenné ; restent la correspondance physiologie -> émotion de la vidéo et le
+# bruit de MODÈLE, commun à tous les spectateurs, que la moyenne de foule n'enlève pas.
+F2 = {
+    "cible_consensus": False,   # modèles d'essai sur la note moyenne de la vidéo : neutre en local, rejeté
+    "foule_theme": True,        # foule élargie aux 3 extraits du thème (tous tenus à part), sans notes
+    "croise": True,             # arguments de foule de l'autre cible (utile seulement avec poids_nonneg)
+    "capteurs_fiables": False,  # foule restreinte aux essais dont le capteur de l'argument est fiable
+    "spectral": True,           # GPU : arguments DE-ridge et Riemann-ridge (EEG brut), tirage n° 0
+    "poids_nonneg": True,       # poids NOESIS ajustés sous contrainte w >= 0 (et non coupés après coup)
+}
+# Pénalité L2 des poids NOESIS. Local, 9 arguments : 1 et 10 font pareil (au plus 0,002 d'écart) ;
+# 50 et 200 coûtent. 10 est retenu avant le run, par prudence : le GPU donne ~34 arguments par cellule.
+NOESIS_L2 = float(__import__("os").environ.get("FOULE_L2", "10"))
+SPECTRAL_GRIDS = {"de": (1.0, 10.0, 100.0, 1000.0), "riemann": (10.0, 100.0, 1000.0, 10000.0)}
+CRITERE_F2 = {
+    "statut": "EXPLORATOIRE : mêmes participants que l'étape F",
+    "principal": "noesis_foule (F2) - noesis_foule (F, job e3b247) > 0, différence appariée par sujet, "
+                 "IC 95 % bootstrap excluant 0, valence ET arousal, tirage de thèmes n° 0",
+    "fixe_le": "2026-11-24, avant le run GPU de F2",
+}
+ALL_SOURCES = SOURCES + ("de", "riemann")
+SENSOR = {s: ("physio",) if s == "physio_net" else ("eeg",) for s in ALL_SOURCES}
+L.NOESIS_ARGS.update({f"soi_{s}": SENSOR[s] for s in ALL_SOURCES})
+for _s in (*ALL_SOURCES, "video"):
+    for _p in ("foule", "theme", "x_foule", "x_theme"):
+        L.NOESIS_ARGS[f"{_p}_{_s}"] = ("foule",)
 
 
 def ridge_fit(x: np.ndarray, y: np.ndarray, alpha: float):
@@ -74,6 +99,76 @@ def crowd(score: np.ndarray, vid: np.ndarray, people: np.ndarray, pool: np.ndarr
     s = np.nan_to_num(sv["sum"].reindex(tv).to_numpy(float)) - np.nan_to_num(sq["sum"].reindex(mi).to_numpy(float))
     c = np.nan_to_num(sv["count"].reindex(tv).to_numpy(float)) - np.nan_to_num(sq["count"].reindex(mi).to_numpy(float))
     return np.where(c > 0, s / np.maximum(c, 1), np.nan), c
+
+
+def consensus(value: np.ndarray, vid: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    """Cible débruitée : moyenne de value sur les essais idx de la même vidéo (NaN si aucun)."""
+    ok = idx[np.isfinite(value[idx])]
+    m = pd.Series(value[ok]).groupby(vid[ok]).mean()
+    return m.reindex(vid[idx]).to_numpy(float)
+
+
+def spectral_features(tensors: list, people: np.ndarray) -> dict:
+    """DE par bande et canal (z robuste par sujet) et espace tangent riemannien recentré par sujet."""
+    _, names, eeg, _ = L.neural_arrays(tensors)
+    de = L.de_features(eeg)
+    for p in np.unique(people):
+        ix = people == p
+        med = np.median(de[ix], axis=0)
+        mad = 1.4826 * np.median(np.abs(de[ix] - med), axis=0)
+        de[ix] = (de[ix] - med) / np.where(mad > 1e-9, mad, 1.0)
+    return {"de": np.clip(de, -5, 5), "riemann": L.riemann_features(eeg, names, people)}
+
+
+def ridge_selected(x, target, ybin, people, fit, es, grid):
+    """Ridge sur la cible (consensus ou note), pénalité choisie sur les sujets es (AUC par sujet)."""
+    ok = fit[np.isfinite(target[fit])]
+    va = es[np.isfinite(ybin[es])]
+    mu, sd = x[ok].mean(0), x[ok].std(0) + 1e-9
+    z = ((x[ok] - mu) / sd).astype(np.float32)
+    ym = target[ok].mean()
+    gram = (z.T @ z).astype(np.float64)              # une seule fois pour toute la grille
+    rhs = z.T.astype(np.float64) @ (target[ok] - ym)
+    zva = (x[va] - mu) / sd
+    best_b, best_auc = None, -np.inf
+    for a in grid:
+        b = np.linalg.solve(gram + a * np.eye(len(gram)), rhs)
+        auc = np.nan_to_num(L.mean_subject_auc(zva @ b + ym, ybin[va], people[va]), nan=-1)
+        if auc > best_auc:
+            best_b, best_auc = b, auc
+    return ((x - mu) / sd) @ best_b + ym
+
+
+def _logistic(x: np.ndarray, t: np.ndarray, lam: float) -> np.ndarray:
+    """Régression logistique L2 (Newton), ordonnée à l'origine non pénalisée ; renvoie les pentes."""
+    x = np.column_stack([np.ones(len(x)), x])
+    w, pen = np.zeros(x.shape[1]), lam * np.r_[0, np.ones(x.shape[1] - 1)]
+    for _ in range(50):
+        p = 1 / (1 + np.exp(-np.clip(x @ w, -30, 30)))
+        h = x.T @ (x * (p * (1 - p))[:, None]) + np.diag(pen) + 1e-9 * np.eye(len(w))
+        step = np.linalg.solve(h, x.T @ (p - t) + pen * w)
+        w -= step
+        if np.abs(step).max() < 1e-8:
+            break
+    return w[1:]
+
+
+def nonneg_weights(z: np.ndarray, y: np.ndarray, lam: float | None = None) -> np.ndarray:
+    """Poids NOESIS réellement contraints à w >= 0 (F2). L'ancien calcul ajuste sans contrainte puis
+    coupe les poids négatifs : avec deux arguments corrélés, il garde le grand poids positif sans le
+    poids négatif qui le compensait. Ici on retire l'argument le plus négatif et on réajuste."""
+    lam = NOESIS_L2 if lam is None else lam
+    ok = np.isfinite(y)
+    z, t = z[ok], y[ok]
+    active = np.ones(z.shape[1], bool)
+    w = np.zeros(z.shape[1])
+    while active.any():
+        wa = _logistic(z[:, active], t, lam)
+        if (wa >= 0).all():
+            w[active] = wa
+            break
+        active[np.flatnonzero(active)[np.argmin(wa)]] = False
+    return w if w.sum() > 0 else np.ones_like(w)
 
 
 def crowd_sample(score, vid, people, pool, targets, n, rng) -> np.ndarray:
@@ -196,9 +291,16 @@ def _neural_scores(rows, tensors, people, vid, theme_split, roles, y2, deadline,
                 fit, es = s["fit"][~held[s["fit"]]], s["es"][~held[s["es"]]]
                 pool = np.flatnonzero(held)
                 phys_f = L.fold_physio(phys, vid, fit, spec.get("pupil", False))
+                ytr = y2
+                if F2["cible_consensus"]:
+                    # Étiquettes douces sur fit = part de « haut » parmi les sujets fit de la vidéo ;
+                    # es garde les étiquettes binaires pour l'arrêt précoce (AUC par sujet).
+                    ytr = y2.copy()
+                    for k in range(y2.shape[1]):
+                        ytr[fit, k] = consensus(y2[:, k], vid, fit)
                 preds = []
                 for seed in range(NEURAL_SEEDS):
-                    model, _ = L.train_network(spec, inputs[spec["align"]], phys_f, y2, people, fit, es,
+                    model, _ = L.train_network(spec, inputs[spec["align"]], phys_f, ytr, people, fit, es,
                                                L.SEED + 1000 * f + 100 * g + seed, device, deadline)
                     preds.append(L._predict(model, torch, inputs[spec["align"]][pool], phys_f[pool],
                                             device, starts)["score"])
@@ -211,6 +313,25 @@ def _neural_scores(rows, tensors, people, vid, theme_split, roles, y2, deadline,
     log["neural"] = {"status": status, "device": device, "seeds": NEURAL_SEEDS,
                      "seconds": round(time.monotonic() - t0, 1)}
     return out
+
+
+def _layers(t, soi, fou, R, cells, nf, n, people, y, reliable, E) -> dict:
+    """Couches NOESIS soi / foule / foule seule, pli par pli sur les arguments de CE pli ; remplit E."""
+    layers = {}
+    for name, names in (("soi", soi), ("foule", soi + fou), ("foule_seule", fou)):
+        merged = {m: np.full(n, np.nan) for m in ("noesis", "stack", "mean")}
+        weights, traces = [], []
+        for f in range(nf):
+            lay = L.noesis_layer({a: R[t][a][f] for a in names}, names, cells[f], people, y[t], reliable)
+            for m in merged:
+                ok = np.isfinite(lay[m])
+                merged[m][ok] = lay[m][ok]
+            weights += lay["weights"]
+            traces += [(f * THEME_GROUPS + c, i, tr_) for c, i, tr_ in lay["traces"]]
+        layers[name] = {**merged, "weights": weights, "traces": traces}
+        for m in merged:
+            E[f"{m}_{name}"] = merged[m]
+    return layers
 
 
 def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, order_of: dict,
@@ -247,8 +368,18 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
     for rel in reliable:
         rel["physio"] = rel.get("ecg", True) or rel.get("gsr", True) or rel.get("resp", True)
     y2 = np.column_stack([y[t] for t in TARGETS]).astype(np.float32)
+    th = np.asarray([theme_of.get(v, re.sub(r"_\d+\.mp4$", "", v)) for v in vid])
+    sens_ok = {k: np.asarray([bool(r.get(k, True)) for r in reliable]) for k in ("eeg", "physio")}
     print(f"[FOULE] {n} essais, {len(set(people))} participants, {len(set(vid))} vidéos, "
-          f"{len(set(theme_of.get(v, v) for v in vid))} thèmes", flush=True)
+          f"{len(set(th))} thèmes, F2={F2}", flush=True)
+    spec_x = {}
+    if tensors is not None and F2["spectral"]:
+        try:
+            spec_x = spectral_features(tensors, people)
+            log["spectral"] = {k: list(v.shape) for k, v in spec_x.items()}
+        except Exception as exc:                   # noqa: BLE001 — journalisé, on continue sans
+            log["spectral"] = {"status": "FAILED", "reason": repr(exc)}
+            print(f"[FOULE] arguments spectraux en échec : {exc!r}", flush=True)
 
     results, export = {"critere": CRITERE, "tirages": {}}, {}
     nf = len(roles)
@@ -271,6 +402,18 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
 
         def put_test(t, k, idx, val):
             T[t].setdefault(k, np.full(n, np.nan))[idx] = val
+
+        def put_crowds(t, src, f, tgt, own, held):
+            """Arguments de foule d'une source : même vidéo, et (F2) même thème ; jamais de note."""
+            pool = held & sens_ok[SENSOR.get(src, ("eeg",))[0]] if F2["capteurs_fiables"] else held
+            m_, c_ = crowd(own, vid, people, pool, tgt)
+            put(t, f"foule_{src}", f, tgt, m_)
+            if F2["foule_theme"]:
+                put(t, f"theme_{src}", f, tgt, crowd(own, th, people, pool, tgt)[0])
+            return c_
+
+        def target_of(t, ok):
+            return consensus(rz[t], vid, ok) if F2["cible_consensus"] else rz[t][ok]
         for f, s in enumerate(roles):
             test_pool = np.zeros(n, bool)
             test_pool[s["test"]] = True
@@ -283,13 +426,13 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                 cells[f].append({"comb": comb, "test": test})
                 for t in TARGETS:
                     ok = fit[np.isfinite(rz[t][fit])]
-                    sc = ridge_fit(x[ok], rz[t][ok], ALPHA_ESSAI)(x)
+                    sc = ridge_fit(x[ok], target_of(t, ok), ALPHA_ESSAI)(x)
                     dv = pd.DataFrame(x[ok]).assign(v=vid[ok], r=rz[t][ok]).groupby("v").mean()
                     sv = ridge_fit(dv.drop(columns="r").to_numpy(), dv.r.to_numpy(), ALPHA_VIDEO)(x)
                     put(t, "soi_ridge", f, tgt, sc[tgt])
-                    m_, n_view[tgt] = crowd(sc, vid, people, held, tgt)
-                    put(t, "foule_ridge", f, tgt, m_)
-                    put(t, "foule_video", f, tgt, crowd(sv, vid, people, held, tgt)[0])
+                    n_view[tgt] = crowd(sc, vid, people, held, tgt)[1]     # sape : spectateurs de la vidéo
+                    put_crowds(t, "ridge", f, tgt, sc, held)
+                    put_crowds(t, "video", f, tgt, sv, held)
                     put_test(t, "foule_ridge_stricte", test, crowd(sc, vid, people, held & test_pool, test)[0])
                     if split == 0:
                         rng = np.random.default_rng(L.SEED + 17 * f + g)
@@ -314,32 +457,47 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                             held = tg == g
                             tgt = np.r_[s["comb"][held[s["comb"]]], s["test"][held[s["test"]]]]
                             put(t, f"soi_{name}", f, tgt, own[tgt])
-                            put(t, f"foule_{name}", f, tgt, crowd(own, vid, people, held, tgt)[0])
+                            put_crowds(t, name, f, tgt, own, held)
+        if split == 0 and spec_x and time.monotonic() < deadline - ANALYSIS_RESERVE_S / 2:
+            t_sp = time.monotonic()
+            for name, xs in spec_x.items():        # après les réseaux : ils ont la priorité
+                for f, s in enumerate(roles):
+                    for g in range(THEME_GROUPS):
+                        held = tg == g
+                        fit, es = s["fit"][~held[s["fit"]]], s["es"][~held[s["es"]]]
+                        tgt = np.r_[s["comb"][held[s["comb"]]], s["test"][held[s["test"]]]]
+                        for t in TARGETS:
+                            ok = fit[np.isfinite(rz[t][fit])]
+                            target = np.full(n, np.nan)
+                            target[ok] = target_of(t, ok)
+                            own = ridge_selected(xs, target, y[t], people, ok, es, SPECTRAL_GRIDS[name])
+                            put(t, f"soi_{name}", f, tgt, own[tgt])
+                            put_crowds(t, name, f, tgt, own, held)
+                print(f"[FOULE] spectral {name} ({time.monotonic() - t_sp:.0f} s)", flush=True)
+            log["spectral_secondes"] = round(time.monotonic() - t_sp, 1)
+        if F2["croise"]:                           # l'autre cible, mêmes plis, mêmes cellules
+            for t, o in (TARGETS, TARGETS[::-1]):
+                for k in [k for k in R[o] if k.startswith(("foule_", "theme_"))]:
+                    R[t][f"x_{k}"] = R[o][k]
         for i, rel in enumerate(reliable):
             rel["foule"] = bool(np.isfinite(n_view[i]) and n_view[i] >= FOULE_MIN)
         test_idx = np.concatenate([c["test"] for cf in cells for c in cf])
         res_split = {}
         for t in TARGETS:
-            soi = [f"soi_{s_}" for s_ in SOURCES if f"soi_{s_}" in R[t]]
-            fou = [f"foule_{s_}" for s_ in SOURCES if f"foule_{s_}" in R[t]] + ["foule_video"]
+            soi = [k for k in R[t] if k.startswith("soi_")]
+            fou = [k for k in R[t] if k.startswith(("foule_", "theme_", "x_"))]
             # valeurs de test : chaque essai lu dans le pli où il est testé
             E = {k: np.where(fold_of_test >= 0, v[np.clip(fold_of_test, 0, None), np.arange(n)], np.nan)
                  for k, v in R[t].items()}
             E.update(T[t])
             layers = {}
-            for name, names in (("soi", soi), ("foule", soi + fou), ("foule_seule", fou)):
-                merged = {m: np.full(n, np.nan) for m in ("noesis", "stack", "mean")}
-                weights, traces = [], []
-                for f in range(nf):              # couche NOESIS pli par pli, sur les arguments de CE pli
-                    lay = L.noesis_layer({a: R[t][a][f] for a in names}, names, cells[f], people, y[t], reliable)
-                    for m in merged:
-                        ok = np.isfinite(lay[m])
-                        merged[m][ok] = lay[m][ok]
-                    weights += lay["weights"]
-                    traces += [(f * THEME_GROUPS + c, i, tr_) for c, i, tr_ in lay["traces"]]
-                layers[name] = {**merged, "weights": weights, "traces": traces}
-                for m in merged:
-                    E[f"{m}_{name}"] = merged[m]
+            weight_fn = L.argument_weights           # restauré après la couche (autres pipelines intacts)
+            if F2["poids_nonneg"]:
+                L.argument_weights = nonneg_weights
+            try:
+                layers = _layers(t, soi, fou, R, cells, nf, n, people, y, reliable, E)
+            finally:
+                L.argument_weights = weight_fn
             P = {k: cell_probit(v, people, cell) for k, v in E.items()}
             per = {k: subject_aucs(v, y[t], people, test_idx) for k, v in P.items()}
             res = {"modeles": {k: summary(per[k], per["noesis_soi"]) for k in per if not k.startswith("courbe_")},
@@ -389,7 +547,8 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
     results["parametres"] = {"foule_min": FOULE_MIN, "groupes_themes": THEME_GROUPS, "tirages": THEME_SPLITS,
                              "alpha_essai": ALPHA_ESSAI, "alpha_video": ALPHA_VIDEO, "plis": L.FOLDS,
                              "graine": L.SEED, "variables": len(L.NN_FEATURES), "essais": n,
-                             "participants": len(set(people))}
+                             "participants": len(set(people)), "graines": NEURAL_SEEDS, "f2": dict(F2)}
+    results["critere_f2"] = CRITERE_F2
     results["journal"] = {**log, "secondes": round(time.monotonic() - t0, 1)}
     (out / "metrics.json").write_text(json.dumps(L._json_safe(results), ensure_ascii=False, indent=1,
                                                  allow_nan=False), encoding="utf-8")
@@ -446,7 +605,14 @@ def main() -> None:
     ap.add_argument("--table", type=Path, help="rated_features.tsv déjà extrait (rejeu, arguments ridge)")
     ap.add_argument("--labels", type=Path, help="labels_train.csv (thèmes, ordre) pour --table")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--f2", action="append", default=[], metavar="CLE=0|1",
+                    help="active/désactive une amélioration F2 (ablation), ex. --f2 foule_theme=0")
     a = ap.parse_args()
+    for kv in a.f2:
+        k, v = kv.split("=")
+        if k not in F2:
+            ap.error(f"clé F2 inconnue : {k}")
+        F2[k] = v not in ("0", "false", "non")
     if a.table:
         rows = pd.read_csv(a.table, sep="\t", low_memory=False).to_dict("records")
         theme, order = label_maps(a.labels)

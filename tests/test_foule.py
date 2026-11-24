@@ -115,6 +115,33 @@ class FouleTests(unittest.TestCase):
         for c in cols:
             np.testing.assert_allclose(ia[c].to_numpy(float), ib[c].to_numpy(float), equal_nan=True, err_msg=c)
 
+    def test_nonneg_weights_refit_instead_of_clipping(self):
+        rng = np.random.default_rng(1)
+        a = rng.normal(size=4000)
+        b = .9 * a + .3 * rng.normal(size=4000)            # b très corrélé à a
+        y = (a - .8 * b + .3 * rng.normal(size=4000) > 0).astype(float)
+        z = np.column_stack([a, b])
+        clipped = L.argument_weights(z, y)                  # ancien calcul : b < 0 coupé, a gonflé
+        w = F.nonneg_weights(z, y, lam=1.0)
+        self.assertEqual(w[1], 0.0)
+        np.testing.assert_allclose(w[0], F._logistic(a[:, None], y, 1.0)[0], rtol=1e-6)
+        self.assertGreater(clipped[0], 1.5 * w[0])
+
+    def test_f2_arguments_present_and_weights_restored(self):
+        rows, _, theme, order = synthetic(seed=5)
+        before = L.argument_weights
+        with tempfile.TemporaryDirectory() as tmp:
+            res = F.foule_experiment(rows, None, theme, order, Path(tmp), 1e18)
+        self.assertIs(L.argument_weights, before)
+        fou = res["tirages"]["0"]["valence"]["arguments"]["foule"]
+        self.assertTrue({"foule_ridge", "theme_ridge", "theme_video", "x_foule_ridge", "x_theme_video"} <= set(fou))
+        self.assertEqual(res["parametres"]["f2"], F.F2)
+
+    def test_consensus_uses_given_rows_only(self):
+        v = np.array(["a", "a", "a", "b"])
+        val = np.array([1., 3., 100., 7.])
+        np.testing.assert_allclose(F.consensus(val, v, np.array([0, 1, 3])), [2., 2., 7.])
+
     def test_small_crowd_is_sapped(self):
         rows, _, theme, order = synthetic(n_people=8, n_themes=8)
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,6 +166,8 @@ class FouleTests(unittest.TestCase):
         self.assertIn("soi_shallow", args["soi"])
         self.assertIn("foule_physio_net", args["foule"])
         self.assertEqual(res["journal"]["neural"]["status"], {"shallow": "COMPLETE", "physio_net": "COMPLETE"})
+        self.assertIn("soi_riemann", args["soi"])          # F2 : arguments spectraux depuis l'EEG brut
+        self.assertIn("theme_de", args["foule"])
 
 
 if __name__ == "__main__":
