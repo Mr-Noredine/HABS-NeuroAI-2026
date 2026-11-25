@@ -64,6 +64,7 @@ F2 = {
     "poids_nonneg": True,       # poids NOESIS ajustés sous contrainte w >= 0 (et non coupés après coup)
     "poids_population": "comb", # sujets du pli qui apprennent les poids : comb | hors_fit (es+comb) | tous (fit+es+comb)
     "decalage_brut": True,      # S2 : niveau d'émotion du groupe de thèmes, en échelle brute (voir DECAL_*)
+    "noesis_x": True,           # X : couche explicable (traces de signaux, règles LPP, témoignages, CDLFP)
 }
 # Pénalité L2 des poids NOESIS. Local, 9 arguments : 1 et 10 font pareil (au plus 0,002 d'écart) ;
 # 50 et 200 coûtent. 10 est retenu avant le run, par prudence : le GPU donne ~34 arguments par cellule.
@@ -153,6 +154,22 @@ def spectral_features(tensors: list, people: np.ndarray, vid: np.ndarray | None 
 #   - avec λ = 1, il est meilleur sur le tirage 0 mais négatif sur le tirage 2 en valence.
 DECAL_LAMBDA = 0.5
 DECAL_SENSIBILITE = (1.0, 1.5, 2.0)
+# Étape X (2026-11-25) : NOESIS-X, couche explicable (experiments/noesis_x.py). Décision fixée AVANT le job, d'après
+# le rejeu local des sorties S2 (développement plis 0-1, confirmation plis 2-3 : valence 0,779, arousal 0,729 contre
+# 0,759 / 0,702 pour S2 + décalage). Poids des familles appris en croisé (cellules f' != f ET g' != g).
+X_RESERVE_S = 300.0               # sans règles s'il reste moins que X_RULES_RESERVE_S avant l'échéance
+X_RULES_RESERVE_S = 1200.0
+CRITERE_X = {
+    "statut": "CONFIRMATOIRE pour l'intégration (rejeu local déjà regardé sur ces participants)",
+    "principal": "noesis_x - noesis_foule_decal_0.5 > 0, IC 95 % bootstrap par participant excluant 0, "
+                 "valence ET arousal, tirage de thèmes n° 0",
+    "secondaires": ["tirages 1-2 (témoignages ridge seulement) : même comparaison",
+                    "part transparente (signal + règles) des contributions",
+                    "fidélité : retirer les 3 arguments principaux baisse |marge| plus que 3 au hasard",
+                    "décision par accord transparent/témoignages contre plus grande marge (attendu défavorable)"],
+    "attendu_local": {"valence": 0.779, "arousal": 0.729, "s2_decal": {"valence": 0.759, "arousal": 0.702}},
+    "fixe_le": "2026-11-25, avant le run GPU X",
+}
 CRITERE_DECAL = {
     "statut": "EXPLORATOIRE",
     "principal": "noesis_foule_decal_0.5 - noesis_foule > 0, IC 95 % bootstrap par participant excluant 0, "
@@ -453,6 +470,55 @@ def _layers(t, soi, fou, R, cells, nf, n, people, y, reliable, E, group=None) ->
     return layers
 
 
+def _noesis_x(t, rows, people, vid, th, cell, yt, P, per, test_idx, rules: bool, out: Path | None):
+    """Étape X : NOESIS-X sur les cellules du tirage ; témoignages = arguments P de la couche (hors ridge,
+    couvert par la famille de signal), décalage en échelle brute. Retourne (bloc de résultats, scores)."""
+    from experiments import noesis_x as X
+    keep = np.flatnonzero(cell >= 0)
+    d = pd.DataFrame({"participant": people[keep], "video": vid[keep], "theme": th[keep],
+                      "cellule": cell[keep], f"y_{t}": yt[keep]})
+    d["f_"], d["g_"] = d.cellule // THEME_GROUPS, d.cellule % THEME_GROUPS
+    feats = pd.DataFrame([rows[i] for i in keep], columns=list(L.NN_FEATURES)).apply(pd.to_numeric, errors="coerce")
+    d = pd.concat([d, feats.reset_index(drop=True)], axis=1)
+    testimony = pd.DataFrame({f"{k}_{t}": np.asarray(v, float)[keep] for k, v in P.items()
+                              if not k.startswith(("noesis_", "stack_", "mean_", "courbe_"))})
+    r = X.run(d, testimony, t, use_rules=rules, certify_undecided=False, log=lambda s_: None)
+    n = len(people)
+
+    def full(v):
+        o = np.full(n, np.nan)
+        o[keep] = v
+        return o
+    ns = len(r["names"]) - 1 - len(r["testimony_names"])
+    C = r["contrib"]
+    dec = np.where(r["decision"] == "high", 1.0, np.where(r["decision"] == "low", 0.0, np.nan))
+    scores = {"noesis_x": full(r["score"]), "noesis_x_cdlfp": full(r["cdlfp"]),
+              "noesis_x_signal": full(C[:, :ns].sum(1)), "noesis_x_regles": full(C[:, ns]),
+              "noesis_x_temoignages": full(C[:, ns + 1:].sum(1))}
+    pers = {k: subject_aucs(v, yt, people, test_idx) for k, v in scores.items()}
+    ref = f"noesis_foule_decal_{DECAL_LAMBDA}"
+    pos = {i: j for j, i in enumerate(keep)}
+    loc = np.asarray([pos[i] for i in test_idx if i in pos])
+    block = {"modeles": {k: summary(pers[k], per["noesis_foule"]) for k in pers},
+             "contre_s2_decal": summary(pers["noesis_x"], per[ref]) if ref in per else None,
+             "part_transparente": round(float(np.mean(r["transparent_share"][loc])), 4),
+             "poids_familles": {nm: round(float(np.mean(r["weights"][:, j])), 4)
+                                for j, nm in enumerate(r["family_names"])},
+             "regles": bool(rules), "temoignages": r["testimony_names"],
+             "diagnostics": X.diagnostics(r, loc)}
+    if out is not None:
+        with (out / f"explications_noesis_x_{t}.jsonl").open("w", encoding="utf-8") as fh:
+            for j, i in enumerate(keep):
+                fh.write(json.dumps({"participant": people[i], "recording": rows[i]["recording"], "video": vid[i],
+                                     "cellule": int(cell[i]), **X.trace_record(r, r["facts"], j)},
+                                    ensure_ascii=False) + "\n")
+        tdir = out / "theories_noesis_x"
+        tdir.mkdir(exist_ok=True)
+        for (f, g), kb in r.get("kbs", {}).items():
+            (tdir / f"{t}_cellule{f * THEME_GROUPS + g:02d}.pl").write_text(X.export_gorgias(kb, t), encoding="utf-8")
+    return block, {**scores, "noesis_x_decision": full(dec)}
+
+
 def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, order_of: dict,
                      out: Path, deadline: float) -> dict:
     out.mkdir(parents=True, exist_ok=True)
@@ -646,6 +712,21 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                                             for lam in (DECAL_LAMBDA, *DECAL_SENSIBILITE)}
             if "noesis_foule_zmix" in per:          # z par cellule contre cellules mélangées, apparié par sujet
                 res["zcellule_contre_zmix"] = summary(per["noesis_foule"], per["noesis_foule_zmix"])
+            if F2.get("noesis_x") and time.monotonic() < deadline - X_RESERVE_S:
+                t_x = time.monotonic()
+                try:                               # un échec de la couche X ne doit pas perdre le job
+                    res["noesis_x"], xs = _noesis_x(
+                        t, rows, people, vid, th, cell, y[t], P, per, test_idx,
+                        rules=split == 0 and time.monotonic() < deadline - X_RULES_RESERVE_S,
+                        out=out if split == 0 else None)
+                    P.update(xs)
+                    m_ = res["noesis_x"]["contre_s2_decal"] or {}
+                    print(f"[FOULE] X tirage {split} {t} : {res['noesis_x']['modeles']['noesis_x']['auc']} "
+                          f"(contre S2+décalage {m_.get('delta', {}).get('moyenne')} {m_.get('delta', {}).get('ic95')}, "
+                          f"{time.monotonic() - t_x:.0f} s)", flush=True)
+                except Exception as exc:           # noqa: BLE001 — journalisé
+                    res["noesis_x"] = {"status": "FAILED", "reason": repr(exc)}
+                    print(f"[FOULE] couche X en échec : {exc!r}", flush=True)
             if split == 0:
                 res["courbe_taille_foule"] = {str(m): summary(per[f"courbe_{m}"])["auc"] for m in (0, *SIZES)}
                 dev = set(L.DEV_PARTICIPANTS)
@@ -699,6 +780,13 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
             "ic95": prim[t].get("sync_contre_sans", {}).get("delta", {}).get("ic95")} for t in TARGETS}}
     ci = results["critere_sync"]["par_cible"]["arousal"]["ic95"]
     results["critere_sync"]["atteint"] = bool(ci and ci[0] > 0)
+    xd = {t: (prim[t].get("noesis_x") or {}).get("contre_s2_decal") or {} for t in TARGETS}
+    results["critere_x"] = {**CRITERE_X, "par_cible": {t: {"auc": (prim[t].get("noesis_x") or {}).get("modeles", {})
+                                                            .get("noesis_x", {}).get("auc"),
+                                                            "delta": d_.get("delta", {}).get("moyenne"),
+                                                            "ic95": d_.get("delta", {}).get("ic95")}
+                                                        for t, d_ in xd.items()}}
+    results["critere_x"]["atteint"] = all(v["ic95"] and v["ic95"][0] > 0 for v in results["critere_x"]["par_cible"].values())
     results["journal"] = {**log, "secondes": round(time.monotonic() - t0, 1)}
     (out / "metrics.json").write_text(json.dumps(L._json_safe(results), ensure_ascii=False, indent=1,
                                                  allow_nan=False), encoding="utf-8")

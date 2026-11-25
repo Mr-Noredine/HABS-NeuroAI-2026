@@ -48,9 +48,31 @@ class FouleTests(unittest.TestCase):
     def setUp(self):
         self._splits = F.THEME_SPLITS
         F.THEME_SPLITS = 1
+        self._x = F.F2["noesis_x"]
+        F.F2["noesis_x"] = False                 # couche X testée à part (test_noesis_x_layer_written)
 
     def tearDown(self):
         F.THEME_SPLITS = self._splits
+        F.F2["noesis_x"] = self._x
+
+    def test_noesis_x_layer_written(self):
+        """Étape X : scores, critère, explications et théories Gorgias écrits ; poids des familles >= 0."""
+        rows, _, theme, order = synthetic(n_people=24, n_themes=8)
+        F.F2["noesis_x"] = True
+        with tempfile.TemporaryDirectory() as tmp:
+            res = F.foule_experiment(rows, None, theme, order, Path(tmp), 1e18)
+            for t in F.TARGETS:
+                blk = res["tirages"]["0"][t]["noesis_x"]
+                self.assertNotIn("status", blk, blk)
+                self.assertGreater(blk["modeles"]["noesis_x"]["auc"], .6)
+                self.assertTrue(all(w >= 0 for w in blk["poids_familles"].values()))
+                lines = (Path(tmp) / f"explications_noesis_x_{t}.jsonl").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), len(rows))
+                self.assertIn("pour_haut", json.loads(lines[0]))
+            self.assertIn("atteint", res["critere_x"])
+            pred = pd.read_csv(Path(tmp) / "predictions.tsv", sep="\t")
+            self.assertIn("noesis_x_valence", pred.columns)
+            self.assertTrue(list((Path(tmp) / "theories_noesis_x").glob("valence_cellule*.pl")))
 
     def test_crowd_uses_other_people_only(self):
         vid = np.array(["a", "a", "a", "b", "a"])
