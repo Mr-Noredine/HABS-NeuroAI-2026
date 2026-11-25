@@ -70,6 +70,11 @@ class FouleTests(unittest.TestCase):
                 self.assertEqual(len(lines), len(rows))
                 self.assertIn("pour_haut", json.loads(lines[0]))
             self.assertIn("atteint", res["critere_x"])
+            self.assertIn("H1", res["critere_x2"])
+            for prefix in F.X_VARIANTES:
+                self.assertIn("modeles", res["tirages"]["0"]["valence"][prefix])
+            self.assertIn("modeles", res["tirages"]["0"]["arousal"]["noesis_x_regles"])
+            self.assertTrue((Path(tmp) / "predictions_noesis_x_regles_valence.tsv").is_file())
             pred = pd.read_csv(Path(tmp) / "predictions.tsv", sep="\t")
             self.assertIn("noesis_x_valence", pred.columns)
             self.assertTrue(list((Path(tmp) / "theories_noesis_x").glob("valence_cellule*.pl")))

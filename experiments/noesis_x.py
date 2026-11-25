@@ -286,7 +286,8 @@ def accrual_closed(c_pos: np.ndarray, c_neg: np.ndarray, kappa: float) -> tuple[
 
 
 # --------------------------------------------------------------------------- familles d'arguments
-TESTIMONY = ("soi_shallow", "foule_shallow", "theme_shallow", "soi_eegnet", "foule_eegnet", "theme_eegnet",
+TESTIMONY = ("soi_ridge", "foule_ridge", "theme_ridge",       # v1.2 : arguments ridge de foule (S2), en témoignages
+             "soi_shallow", "foule_shallow", "theme_shallow", "soi_eegnet", "foule_eegnet", "theme_eegnet",
              "soi_physio_net", "foule_physio_net", "theme_physio_net", "soi_sync", "foule_sync", "theme_sync",
              "soi_de", "foule_de", "theme_de", "soi_riemann", "foule_riemann", "theme_riemann",
              "foule_video", "theme_video", "decalage_brut")
@@ -344,7 +345,11 @@ def rule_family(facts: pd.DataFrame, cols: list[str], y: np.ndarray, people: np.
 
 # --------------------------------------------------------------------------- protocole complet
 def run(d: pd.DataFrame, testimony: pd.DataFrame, target: str, use_rules: bool = True,
-        certify_undecided: bool = False, lam: float = 10.0, log=print) -> dict:
+        certify_undecided: bool = False, lam: float = 10.0, signal_alpha: float = 100.0,
+        center_signal: bool = False, offset_fixed: float | None = None, exclude: tuple = (), log=print) -> dict:
+    """center_signal : traces de signal centrées par (sujet, cellule) (aucune information de niveau du groupe de thèmes) ;
+    offset_fixed : le décalage brut sort de la combinaison apprise et s'ajoute avec ce λ fixe, comme dans S2
+    (score = probit par (sujet, cellule) du noyau + λ × décalage)."""
     """NOESIS-X sur toutes les cellules (f, g). Familles : signal (transparent), règles (transparent),
     témoignages (modèles de foule du run S2). Poids des familles appris en croisé : cellule (f, g) apprise
     sur les cellules f' != f ET g' != g (aucune note des participants ni des thèmes de la cellule)."""
@@ -362,7 +367,7 @@ def run(d: pd.DataFrame, testimony: pd.DataFrame, target: str, use_rules: bool =
         for g in range(4):
             tr = np.flatnonzero((f_ != f) & (g_ != g))
             te = np.flatnonzero((f_ == f) & (g_ == g))
-            S[te], _ = signal_family(facts, cols, y, tr, te)
+            S[te], _ = signal_family(facts, cols, y, tr, te, alpha=signal_alpha)
             if use_rules:
                 rf = rule_family(facts, cols, y, people, tr, te, certify_undecided)
                 R[te], rstatus[te], rlevel[te] = rf["contrib"], rf["status"], rf["level"]
@@ -377,7 +382,11 @@ def run(d: pd.DataFrame, testimony: pd.DataFrame, target: str, use_rules: bool =
         return np.nan_to_num(out)
     # Témoignages : probit par (sujet, cellule) comme dans la couche S2, sauf le décalage brut, constant par
     # (sujet, cellule) par construction, qui entre en échelle brute (z dans la cellule) comme dans S2.
-    names_t = [m for m in TESTIMONY if f"{m}_{target}" in testimony.columns]
+    names_t = [m for m in TESTIMONY if f"{m}_{target}" in testimony.columns and m not in exclude
+               and not (offset_fixed is not None and m == "decalage_brut")]
+    if center_signal:                                     # rang intra-(sujet, cellule) seulement
+        key = pd.Series(people).astype(str) + "\x1f" + pd.Series(cell).astype(str)
+        S = S - pd.DataFrame(S).groupby(key.values).transform("mean").to_numpy()
     T = (np.column_stack([zcell(testimony[f"{m}_{target}"].to_numpy(float)) if m == "decalage_brut" else
                           np.nan_to_num(F.cell_probit(testimony[f"{m}_{target}"].to_numpy(float), people, cell))
                           for m in names_t]) if names_t else np.zeros((n, 0)))
@@ -406,12 +415,17 @@ def run(d: pd.DataFrame, testimony: pd.DataFrame, target: str, use_rules: bool =
         kappa[ix] = 1.0 / (np.median(c_pos[ix] + c_neg[ix]) + 1e-9)    # échelle sans label (transductive)
     i_h, i_l = accrual_closed(c_pos, c_neg, kappa)
     margin = c_pos - c_neg                    # limite de faible évidence de CDLFP : I_haut − I_bas → κ (C+ − C−)
+    core = margin
+    if offset_fixed is not None:
+        off = np.nan_to_num(testimony[f"decalage_brut_{target}"].to_numpy(float)) \
+            if f"decalage_brut_{target}" in testimony.columns else np.zeros(n)
+        margin = np.nan_to_num(F.cell_probit(core, people, cell)) + offset_fixed * off
     n_tr = len(cols) + 1
     m_tr, m_te = alive[:, :n_tr].sum(1), alive[:, n_tr:].sum(1)
     agree = (np.sign(m_tr) == np.sign(m_te)) & (m_tr != 0) & (m_te != 0)
     decision = np.where(~agree, "ABSTAIN", np.where(margin > 0, "high", "low"))
     transparent = np.abs(allc[:, :n_tr]).sum(1) / (np.abs(allc).sum(1) + 1e-12)
-    return {"score": margin, "cdlfp": i_h ** 2 - i_l ** 2, "linear": margin, "i_high": i_h, "i_low": i_l,
+    return {"score": margin, "core": core, "cdlfp": i_h ** 2 - i_l ** 2, "linear": margin, "i_high": i_h, "i_low": i_l,
             "decision": decision, "margin_transparent": m_tr, "margin_testimony": m_te,
             "contrib": allc, "names": cols + ["regles"] + names_t, "testimony_names": names_t,
             "weights": W, "family_names": names,
@@ -430,7 +444,8 @@ _PHYSIO = {"ecg_bpm": "fréquence cardiaque", "ecg_rr_variability": "variabilit�
            "eeg_alpha_asymmetry": "asymétrie alpha frontale", "eeg_alpha_asymmetry_pairs": "asymétrie alpha (paires)",
            "eeg_theta_beta_frontal": "rapport thêta/bêta frontal", "eeg_beta_alpha_posterior": "rapport bêta/alpha postérieur"}
 _MODELS = {"shallow": "ShallowConvNet", "eegnet": "EEGNet", "physio_net": "CNN physio", "sync": "synchronie",
-           "de": "entropie différentielle", "riemann": "géométrie riemannienne", "video": "modèle vidéo"}
+           "de": "entropie différentielle", "riemann": "géométrie riemannienne", "video": "modèle vidéo",
+           "ridge": "ridge sur les 47 traces"}
 _POLES = {"valence": ("agréable", "désagréable"), "arousal": ("activation forte", "calme")}
 
 
