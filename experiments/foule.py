@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -699,6 +700,7 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
         cells_layer = [[{"comb": np.concatenate([c["comb"] for h, c in enumerate(cf) if h != g]),
                          "test": cf[g]["test"]} for g in range(len(cf))] for cf in cells]
         res_split = {}
+        split_export = {}                    # rejeu local : export de chaque tirage (FOULE_EXPORT_SPLITS)
         for t in TARGETS:
             soi = [k for k in R[t] if k.startswith("soi_")]
             fou = [k for k in R[t] if k.startswith(("foule_", "theme_", "x_"))]
@@ -772,10 +774,18 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
                                                           "spectateurs": n_view[i], **tr_}),
                                             ensure_ascii=False) + "\n")
             res_split[t] = res
+            if split > 0 and os.environ.get("FOULE_EXPORT_SPLITS"):
+                split_export[t] = P
             d = res["modeles"]["noesis_foule"].get("delta", {})
             print(f"[FOULE] tirage {split} {t} : soi {res['modeles']['noesis_soi']['auc']} -> foule "
                   f"{res['modeles']['noesis_foule']['auc']} (delta {d.get('moyenne')} {d.get('ic95')})", flush=True)
         results["tirages"][str(split)] = res_split
+        if split_export:
+            pd.DataFrame({"participant": people, "recording": [r["recording"] for r in rows], "video": vid,
+                          "cellule": cell, **{f"y_{t}": y[t] for t in TARGETS},
+                          **{f"{k}_{t}": v for t in split_export for k, v in split_export[t].items()
+                             if not k.startswith("courbe_")}}).to_csv(out / f"predictions_tirage{split}.tsv",
+                                                                     sep="\t", index=False)
         if split == 0:
             pd.DataFrame({"participant": people, "recording": [r["recording"] for r in rows], "video": vid,
                           "theme": [theme_of.get(v, v) for v in vid], "jour": day, "ordre": order,
@@ -787,6 +797,8 @@ def foule_experiment(rows: list[dict], tensors: list | None, theme_of: dict, ord
             results["arret"] = f"échéance atteinte après le tirage {split}"
             break
     for t, ctx in x_ctx.items():                 # passe « règles » (v1.2a) en fin de job, si le temps le permet
+        if os.environ.get("FOULE_X_REGLES", "1") == "0":
+            break
         if time.monotonic() > deadline - X_RULES_RESERVE_S:
             results.setdefault("journal_x", {})[t] = "règles sautées : temps insuffisant"
             continue
