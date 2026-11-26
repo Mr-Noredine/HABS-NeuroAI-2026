@@ -9,9 +9,12 @@ L.neural_split. Pour la cellule (f, g) :
 - encodeurs (régression logistique L2) ajustés sur les participants « fit », thèmes ≠ g ; C choisi par validation
   interne PAR THÈMES sur ces mêmes participants « fit » (jamais les thèmes g, jamais es/comb/test) ;
 - paramètres de fusion (fiabilités r_b, transport K) et poids de l'ensemble appris sur les participants « comb »
-  des groupes h ≠ g, notés par le modèle de LEUR cellule (f, h), qui n'a jamais vu le thème h ;
-- seuils d'isolation (dissonance) et seuil booléen : participants « es », sans aucune note ;
-- test : participants du pli f sur les thèmes du groupe g.
+  des groupes h ≠ g, notés par un encodeur « paire » (g, h) ajusté sur les « fit » des thèmes ∉ {g, h}
+  (STRICT_SECOND_ORDER ; False = modèle de LEUR cellule (f, h) comme foule.py, qui a vu les notes « fit » du groupe g) ;
+- seuils d'isolation (dissonance) et seuil booléen : participants « es », sans aucune note, sessions rééchantillonnées
+  à la taille des sessions testées ;
+- test : participants du pli f sur les thèmes du groupe g. Aucune note du groupe g (de quiconque) ni d'un participant
+  de test n'atteint la cellule (f, g) : tests d'invariance de tests/test_noesis_ai_habs.py.
 Usage : python -m experiments.noesis_ai_habs --table T --labels L --out O [--refs0 P0] [--refs12 DIR] [--quick]
 """
 from __future__ import annotations
@@ -37,6 +40,10 @@ CROWD = ("FOULE_VIDEO", "FOULE_THEME")
 C_GRID = (1e-4, 1e-3, 1e-2, 1e-1)          # forte régularisation : ~190 vidéos d'entraînement seulement
 RAW_PREFIX = {"EEG": ("eeg_",), "COEUR": ("ecg_",), "PEAU_RESP": ("gsr_", "resp_")}
 COVERAGES = (.5, .6, .7, .8, .9, 1.0)
+# Second ordre (leçon 3) : True = les arguments es/comb qui apprennent la fusion d'une cellule (f, g) viennent
+# d'encodeurs « paires » sans le groupe g ; False = protocole de foule.py (encodeurs des cellules (f, h), qui ont vu
+# les notes des participants « fit » sur les vidéos du groupe g).
+STRICT_SECOND_ORDER = True
 
 
 # --------------------------------------------------------------------------- noyau mathématique
@@ -264,21 +271,32 @@ def dead_banks(raw: dict, rows: np.ndarray, names: list[str]) -> list[int]:
     out = []
     for j, b in enumerate(names):
         if b in raw and len(rows) > 2:
-            sd = np.nanstd(raw[b][rows], 0)
-            if np.mean(sd < 1e-9) >= .5:
+            x = raw[b][rows]
+            n = np.isfinite(x).sum(0)               # trace absente (aucune valeur finie : capteur manquant) = morte ;
+            m = np.nansum(x, 0) / np.maximum(n, 1)  # np.nanstd y rendait NaN (« Degrees of freedom <= 0 ») et
+            sd = np.sqrt(np.nansum((x - m) ** 2, 0) / np.maximum(n, 1))   # NaN < 1e-9 est faux : jamais isolée
+            if np.mean((n == 0) | (sd < 1e-9)) >= .5:
                 out.append(j)
     return out
 
 
-def isolation_threshold(P_es: np.ndarray, people_es: np.ndarray, rng: np.random.Generator, n_boot: int) -> float:
-    """99e centile de la statistique de dissonance sur des sessions rééchantillonnées de participants « es » (propres)."""
+def session_rows(people_te: np.ndarray) -> int:
+    """Taille typique d'une session testée (essais d'un participant dans UNE cellule) : effectifs seuls, sans note."""
+    return int(np.median(np.unique(people_te, return_counts=True)[1])) if len(people_te) else 0
+
+
+def isolation_threshold(P_es: np.ndarray, people_es: np.ndarray, rng: np.random.Generator, n_boot: int,
+                        n_rows: int | None = None) -> float:
+    """99e centile de la statistique de dissonance sur des sessions rééchantillonnées de participants « es » (propres).
+    n_rows : taille des sessions rééchantillonnées, celle des sessions testées (un seul groupe de thèmes, alors que les
+    essais « es » d'un participant couvrent les trois autres) ; sinon la statistique nulle serait trop concentrée."""
     ids = np.unique(people_es)
     if not len(ids):
         return np.inf
     vals = []
     for _ in range(n_boot):
         rows = np.flatnonzero(people_es == rng.choice(ids))
-        vals.append(isolation_statistic(P_es[rng.choice(rows, len(rows))])[0])
+        vals.append(isolation_statistic(P_es[rng.choice(rows, n_rows or len(rows))])[0])
     return float(np.quantile(vals, .99))
 
 
@@ -330,8 +348,32 @@ def apply_cell(ob: dict, Pr, NOVr, rows, people, raw, isolate: bool) -> tuple[di
     return outs, flags
 
 
+def pair_arguments(ctx: Context, y, s: dict, tg, fit_by_group: dict, ob: dict, g: int, groups: list, n: int) -> tuple:
+    """Second ordre strict : arguments es/comb du groupe h ≠ g produits par un encodeur « paire » (g, h) ajusté sur les
+    participants « fit » des thèmes ∉ {g, h}, avec le C déjà choisi pour la cellule (f, g) (sélection sans le groupe g).
+    Ainsi aucune note du groupe g, de QUICONQUE, n'entre dans la fusion, l'ensemble ou les seuils de la cellule (f, g)."""
+    names = list(ob["names"])
+    Pc, Nc = np.full((n, len(names)), np.nan), np.full((n, len(names)), np.nan)
+    used = []
+    for h in groups:
+        if h == g:
+            continue
+        rows_h = _concat(s[r][tg[s[r]] == h] for r in ("es", "comb"))
+        fit_gh = _concat(fit_by_group[k] for k in groups if k not in (g, h))
+        for j, b in enumerate(names):
+            m = fit_logit(ctx.Xb[b], y, fit_gh, ob["banks"][b][2])
+            dens = density_stats((ctx.Xb[b][fit_gh] - m[0]) / m[1])
+            Pc[rows_h, j] = predict_logit(m, ctx.Xb[b], rows_h)
+            Nc[rows_h, j] = novelty((ctx.Xb[b][rows_h] - m[0]) / m[1], dens)
+        used.append({"cell": None, "objet": f"encodeurs_paire_{g}_{h}", "rows": fit_gh, "test": ob["test"], "group": g})
+    return Pc, Nc, used
+
+
 def run_partition(ctx: Context, split: int, target: str, quick: bool, rng: np.random.Generator,
-                  log=print) -> dict:
+                  log=print, strict: bool | None = None) -> dict:
+    """Une partition de thèmes, une cible. Arguments stockés PAR PLI (un essai « comb » d'un pli est « test » d'un
+    autre) ; la sortie « P »/« NOV » ne garde, pour chaque essai, que les arguments de SA cellule de test."""
+    strict = STRICT_SECOND_ORDER if strict is None else strict
     y, people = ctx.y[target], ctx.people
     tg = F.theme_groups(ctx.vid, ctx.theme_of, L.SEED + split)
     themes = ctx.d.theme.astype(str).to_numpy()
@@ -339,13 +381,14 @@ def run_partition(ctx: Context, split: int, target: str, quick: bool, rng: np.ra
     grid = (1e-3, 1e-2) if quick else C_GRID
     names = list(ctx.banks)
     n, B = len(y), len(names)
-    P, NOV = np.full((n, B), np.nan), np.full((n, B), np.nan)
+    P_out, NOV_out = np.full((n, B), np.nan), np.full((n, B), np.nan)
     scores = {m: np.full(n, np.nan) for m in MODELS}
     states = {m: {} for m in ("noesis", "noesis_u", "noesis_corps")}
     cell = np.full(n, -1)
     cells, used = {}, []
     for f in ([0] if quick else range(len(ctx.roles))):
         s = ctx.roles[f]
+        P, NOV = np.full((n, B), np.nan), np.full((n, B), np.nan)       # arguments du pli f seulement
         fit_by_group = {h: s["fit"][(tg[s["fit"]] == h) & np.isfinite(y[s["fit"]])] for h in groups}
         objs = {}
         for g in groups:
@@ -368,36 +411,51 @@ def run_partition(ctx: Context, split: int, target: str, quick: bool, rng: np.ra
                 scores[name][test_g] = predict_logit(ob[name][0], Xm, test_g)
             used.append({"cell": (f, g), "objet": "encodeurs+scaler+densite+selection_C", "rows": fit,
                          "test": test_g, "group": g})
+            ob["fit"] = fit
             objs[g] = ob
         for g in groups:                            # fusion, ensemble, seuils : autres groupes de thèmes seulement
             ob = objs[g]
             comb_o = _concat(s["comb"][tg[s["comb"]] == h] for h in groups if h != g)
             es_o = _concat(s["es"][tg[s["es"]] == h] for h in groups if h != g)
-            ob["fusion"] = fit_fusion(P[comb_o], NOV[comb_o], y[comb_o], density=True)
-            ob["fusion_u"] = fit_fusion(P[comb_o], NOV[comb_o], y[comb_o], density=False)
-            ob["fusion_corps"] = fit_fusion(P[comb_o][:, :len(BODY)], NOV[comb_o][:, :len(BODY)], y[comb_o], density=True)
-            ob["ens"] = fit_ensemble(P[comb_o], y[comb_o])
-            ob["thr"] = isolation_threshold(P[es_o], people[es_o], rng, 60 if quick else 300)
-            es_states = noesis_forward(t.tensor(P[es_o]), t.tensor(NOV[es_o]), *ob["fusion"])
+            if strict:                              # arguments es/comb sans aucune note du groupe g
+                Pc, Nc, prov = pair_arguments(ctx, y, s, tg, fit_by_group, ob, g, groups, n)
+            else:                                   # arguments des cellules (f, h) : leurs encodeurs ont vu le groupe g
+                Pc, Nc = P, NOV
+                prov = [{"objet": f"encodeurs_cellule_{h}_pour_comb", "rows": objs[h]["fit"]} for h in groups if h != g]
+            used += [{**u, "cell": (f, g), "test": ob["test"], "group": g} for u in prov]
+            ob["fusion"] = fit_fusion(Pc[comb_o], Nc[comb_o], y[comb_o], density=True)
+            ob["fusion_u"] = fit_fusion(Pc[comb_o], Nc[comb_o], y[comb_o], density=False)
+            ob["fusion_corps"] = fit_fusion(Pc[comb_o][:, :len(BODY)], Nc[comb_o][:, :len(BODY)], y[comb_o], density=True)
+            ob["ens"] = fit_ensemble(Pc[comb_o], y[comb_o])
+            te = ob["test"]
+            ob["thr"] = isolation_threshold(Pc[es_o], people[es_o], rng, 60 if quick else 300,
+                                            session_rows(people[te]))
+            es_states = noesis_forward(t.tensor(Pc[es_o]), t.tensor(Nc[es_o]), *ob["fusion"])
             ob["crisp"] = crisp_threshold({k: v.detach().numpy() for k, v in es_states.items() if v.dim() == 1})
             used += [{"cell": (f, g), "objet": "fusion+ensemble", "rows": comb_o, "test": ob["test"], "group": g},
                      {"cell": (f, g), "objet": "seuils_dissonance+booleen", "rows": es_o, "test": ob["test"], "group": g}]
-            te = ob["test"]
             outs, _ = apply_cell(ob, P[te], NOV[te], te, people, ctx.raw, isolate=False)
             for m_, o in outs.items():
                 scores[m_][te] = o["s"]
                 if m_ in states:
                     for k, v in o.items():
                         states[m_].setdefault(k, np.full(n, np.nan))[te] = v
+            P_out[te], NOV_out[te] = P[te], NOV[te]
             cells[(f, g)] = ob
         log(f"  tirage {split} {target} pli {f} : 4 cellules")
-    return {"tg": tg, "cell": cell, "scores": scores, "states": states, "P": P, "NOV": NOV, "cells": cells,
-            "used": used, "themes": themes}
+    return {"tg": tg, "cell": cell, "scores": scores, "states": states, "P": P_out, "NOV": NOV_out, "cells": cells,
+            "used": used, "themes": themes, "strict": strict}
 
 
 # --------------------------------------------------------------------------- métriques
 def per_subject(score, y, people, idx) -> dict:
     return F.subject_aucs(np.asarray(score, float), y, people, idx)
+
+
+def bank_aucs(part: dict, y, people, idx, names: list[str]) -> dict:
+    """Leçon 6 : AUC par sujet de chaque banque seule (arguments de SA cellule de test). Une fusion qui dépasse
+    nettement sa meilleure banque seule est un signal d'alerte de fuite."""
+    return {f"banque_{b}": per_subject(part["P"][:, j], y, people, idx) for j, b in enumerate(names)}
 
 
 def ece_brier(p, y, idx, bins: int = 10) -> dict:
@@ -446,6 +504,8 @@ def corrupted_inputs(ctx: Context, part: dict, kind: str, frac: float, rng: np.r
 
 
 def rescore(ctx: Context, part: dict, y, Xb, Xbody, Xall, raw, isolate: bool) -> tuple[dict, dict, dict]:
+    """Rejoue chaque cellule sur des entrées (éventuellement corrompues). Les drapeaux d'isolation sont rendus PAR
+    SESSION (participant, cellule) : un participant de test apparaît dans les quatre cellules de son pli."""
     n = len(y)
     sc = {m: np.full(n, np.nan) for m in MODELS}
     unc = {}
@@ -456,7 +516,7 @@ def rescore(ctx: Context, part: dict, y, Xb, Xbody, Xall, raw, isolate: bool) ->
         Nr = np.column_stack([novelty((Xb[b][te] - ob["banks"][b][0][0]) / ob["banks"][b][0][1], ob["banks"][b][1])
                               for b in ob["names"]])
         outs, fl = apply_cell(ob, Pr, Nr, te, ctx.people, raw, isolate)
-        flags.update(fl)
+        flags.update({(p, f, g): v for p, v in fl.items()})
         for m_, o in outs.items():
             sc[m_][te] = o["s"]
             for k in ("V", "D", "U_p"):
@@ -483,8 +543,11 @@ def certificate(ob: dict, Pr: np.ndarray, Nr: np.ndarray, mask: np.ndarray, trut
     alive = [j for j in range(len(names)) if mask[j] > 0]
     suff = next((sub for k in range(1, len(alive) + 1) for sub in itertools.combinations(alive, k)
                  if decision(sub)[0] == dec and abs(decision(sub)[1] - .5) > 1e-3), None)
-    flip = next((sub for k in range(1, len(alive) + 1) for sub in itertools.combinations(alive, k)
-                 if decision([j for j in alive if j not in sub])[0] != dec), None)
+
+    def flips(sub):                     # s = 0,5 (toutes les banques retirées) : abstention, pas une bascule vers « bas »
+        d_, s_ = decision([j for j in alive if j not in sub])
+        return d_ != dec and abs(s_ - .5) > 1e-3
+    flip = next((sub for k in range(1, len(alive) + 1) for sub in itertools.combinations(alive, k) if flips(sub)), None)
     return {"banques": {b: {"p_haut": round(float(Pr[j]), 3), "I": round(float(st["I_b"][0, j]), 3),
                             "O": round(float(st["O_b"][0, j]), 3),
                             "U": round(float(1 - st["I_b"][0, j] - st["O_b"][0, j]), 3),
@@ -523,7 +586,8 @@ def experiments(ctx: Context, refs: dict, quick: bool, out: Path, log=print) -> 
     rng = np.random.default_rng(L.SEED)
     people = ctx.people
     res = {"protocole": {"essais": len(ctx.d), "participants": int(len(set(people))), "videos": int(len(set(ctx.vid))),
-                         "rapide": quick, "grille_C": (1e-3, 1e-2) if quick else C_GRID},
+                         "rapide": quick, "grille_C": (1e-3, 1e-2) if quick else C_GRID,
+                         "second_ordre_strict": STRICT_SECOND_ORDER},
            "exp1": {}, "exp2": {}, "exp3": {}, "exp4": {}, "fuites": {"violations": 0, "verifications": 0}}
     parts, per_all = {}, {}
     for split in ([0] if quick else [0, 1, 2]):
@@ -545,11 +609,21 @@ def experiments(ctx: Context, refs: dict, quick: bool, out: Path, log=print) -> 
                 bad_t = set(part["themes"][rows]) & set(part["themes"][te])
                 res["fuites"]["verifications"] += 1
                 res["fuites"]["violations"] += int(bool(bad_p) or bool(bad_t))
+            per.update(bank_aucs(part, y, people, idx, list(ctx.banks)))
             block = {m: F.summary(v) for m, v in per.items()}
             for a, b in (("noesis", "ridge141"), ("noesis", "ensemble"), ("noesis", "noesis_x"), ("noesis", "s2_decal"),
                          ("noesis_u", "noesis"), ("noesis_corps", "ridge47")):
                 if a in per and b in per:
                     block[f"{a}_contre_{b}"] = F.summary(per[a], per[b]).get("delta")
+            best = max((m for m in per if m.startswith("banque_")), key=lambda m: block[m]["auc"] or 0)
+            block["meilleure_banque"] = best             # leçon 6 : choisie sur le test, donc alarme prudente
+            for a in ("noesis", "ensemble"):
+                block[f"{a}_contre_meilleure_banque"] = F.summary(per[a], per[best]).get("delta")
+            # Métrique de foule.py : rang-probit par sujet ET par cellule. L'AUC brute mélange les quatre cellules d'un
+            # sujet ; leurs décalages suivent les notes des AUTRES groupes (vidéos partagées) : biais négatif sous
+            # l'hypothèse nulle (synthétique nul : noesis 0,477 brut, z = -3,3, 32 graines ; 0,496 intra-cellule, 24).
+            block["intra_cellule"] = {m: F.summary(per_subject(F.cell_probit(part["scores"][m], people, part["cell"]),
+                                                               y, people, idx))["auc"] for m in MODELS}
             res["exp1"][f"tirage{split}_{tg}"] = block
             per_all[(split, tg)] = per
             out.mkdir(parents=True, exist_ok=True)     # scores essai par essai : comparaison locale aux références
@@ -586,15 +660,16 @@ def experiments(ctx: Context, refs: dict, quick: bool, out: Path, log=print) -> 
                 row = {m: F.summary(per_subject(sc[m], y, people, idx))["auc"] for m in MODELS}
                 if iso:
                     target_bank = {"gsr_off": 2, "eeg_invert": 0, "eeg_noise": 0, "foule_noise": 3}.get(kind)
-                    healthy = [p for p in test_people if p not in flat]
+                    healthy = [v for k, v in flags.items() if k[0] not in flat]          # sessions (participant, cellule)
                     if kind is None:
-                        row["fausses_alertes"] = round(float(np.mean([bool(flags.get(p)) for p in healthy])), 4)
+                        row["fausses_alertes"] = round(float(np.mean([bool(v) for v in healthy])), 4) if healthy else None
                         fl = [p for p in test_people if p in flat]
-                        row["gsr_plate_detectee"] = round(float(np.mean([2 in flags.get(p, []) for p in fl])), 4) if fl else None
+                        fl_s = [v for k, v in flags.items() if k[0] in flat]
+                        row["gsr_plate_detectee"] = round(float(np.mean([2 in v for v in fl_s])), 4) if fl_s else None
                         for m in ("noesis", "ensemble"):
                             rows_out[f"plats_{m}_isolation"] = F.summary(per_subject(sc[m], y, people, idx[np.isin(people[idx], fl)]))["auc"] if fl else None
                     else:
-                        row["isolation_correcte"] = round(float(np.mean([target_bank in flags.get(p, []) for p in test_people])), 4)
+                        row["isolation_correcte"] = round(float(np.mean([target_bank in v for v in flags.values()])), 4)
                 elif kind is None:
                     fl = [p for p in test_people if p in flat]
                     for m in ("noesis", "ensemble", "ridge141"):
