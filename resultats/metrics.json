@@ -4,7 +4,7 @@
   "participants": 304,
   "videos": 252,
   "themes": 84,
-  "traces": 141,
+  "traces": 156,
   "alpha": 10000.0,
   "tirages": 3,
   "cellules": "4 plis de participants x 4 groupes de thèmes jamais vus"
@@ -115,7 +115,7 @@
      ]
     }
    },
-   "tout": {
+   "trace141": {
     "tirage0": {
      "auc": 0.7307,
      "sujets": 304,
@@ -138,6 +138,58 @@
      "ic95": [
       0.7132,
       0.7321
+     ]
+    }
+   },
+   "gates": {
+    "tirage0": {
+     "auc": 0.6014,
+     "sujets": 304,
+     "ic95": [
+      0.5902,
+      0.6126
+     ]
+    },
+    "tirage1": {
+     "auc": 0.5589,
+     "sujets": 304,
+     "ic95": [
+      0.5483,
+      0.5694
+     ]
+    },
+    "tirage2": {
+     "auc": 0.5967,
+     "sujets": 304,
+     "ic95": [
+      0.5857,
+      0.6077
+     ]
+    }
+   },
+   "tout": {
+    "tirage0": {
+     "auc": 0.7475,
+     "sujets": 304,
+     "ic95": [
+      0.7373,
+      0.7571
+     ]
+    },
+    "tirage1": {
+     "auc": 0.6888,
+     "sujets": 304,
+     "ic95": [
+      0.6786,
+      0.6984
+     ]
+    },
+    "tirage2": {
+     "auc": 0.7292,
+     "sujets": 304,
+     "ic95": [
+      0.7189,
+      0.7386
      ]
     }
    }
@@ -247,7 +299,7 @@
      ]
     }
    },
-   "tout": {
+   "trace141": {
     "tirage0": {
      "auc": 0.7221,
      "sujets": 303,
@@ -272,316 +324,422 @@
       0.7246
      ]
     }
+   },
+   "gates": {
+    "tirage0": {
+     "auc": 0.7153,
+     "sujets": 303,
+     "ic95": [
+      0.7028,
+      0.7281
+     ]
+    },
+    "tirage1": {
+     "auc": 0.7084,
+     "sujets": 303,
+     "ic95": [
+      0.6957,
+      0.7209
+     ]
+    },
+    "tirage2": {
+     "auc": 0.7107,
+     "sujets": 303,
+     "ic95": [
+      0.6977,
+      0.7241
+     ]
+    }
+   },
+   "tout": {
+    "tirage0": {
+     "auc": 0.7438,
+     "sujets": 303,
+     "ic95": [
+      0.7305,
+      0.7566
+     ]
+    },
+    "tirage1": {
+     "auc": 0.7503,
+     "sujets": 303,
+     "ic95": [
+      0.7364,
+      0.7638
+     ]
+    },
+    "tirage2": {
+     "auc": 0.7429,
+     "sujets": 303,
+     "ic95": [
+      0.7297,
+      0.7561
+     ]
+    }
    }
   }
  },
  "modele": {
   "valence": {
    "tirage0": {
-    "auc": 0.7307,
+    "auc": 0.7475,
     "sujets": 304,
     "ic95": [
-     0.7207,
-     0.7406
+     0.7373,
+     0.7571
     ],
     "delta": {
-     "moyenne": 0.1729,
+     "moyenne": 0.1896,
      "ic95": [
-      0.1596,
-      0.1858
+      0.1762,
+      0.2024
      ],
      "sujets": 304
     }
    },
    "tirage1": {
-    "auc": 0.6714,
+    "auc": 0.6888,
     "sujets": 304,
     "ic95": [
-     0.6618,
-     0.681
+     0.6786,
+     0.6984
     ],
     "delta": {
-     "moyenne": 0.1318,
+     "moyenne": 0.1492,
      "ic95": [
-      0.1191,
-      0.1445
+      0.1357,
+      0.1621
      ],
      "sujets": 304
     }
    },
    "tirage2": {
-    "auc": 0.723,
+    "auc": 0.7292,
     "sujets": 304,
     "ic95": [
-     0.7132,
-     0.7321
+     0.7189,
+     0.7386
     ],
     "delta": {
-     "moyenne": 0.1688,
+     "moyenne": 0.175,
      "ic95": [
-      0.1562,
-      0.1814
+      0.162,
+      0.1877
      ],
      "sujets": 304
     }
    },
-   "moyenne_tirages": 0.7084
+   "moyenne_tirages": 0.7218
   },
   "arousal": {
    "tirage0": {
-    "auc": 0.7221,
+    "auc": 0.7438,
     "sujets": 303,
     "ic95": [
-     0.7101,
-     0.7342
+     0.7305,
+     0.7566
     ],
     "delta": {
-     "moyenne": 0.1554,
+     "moyenne": 0.1771,
      "ic95": [
-      0.1403,
-      0.1703
+      0.1611,
+      0.1929
      ],
      "sujets": 303
     }
    },
    "tirage1": {
-    "auc": 0.7052,
+    "auc": 0.7503,
     "sujets": 303,
     "ic95": [
-     0.6924,
-     0.7178
+     0.7364,
+     0.7638
     ],
     "delta": {
-     "moyenne": 0.1433,
+     "moyenne": 0.1884,
      "ic95": [
-      0.1284,
-      0.1579
+      0.1724,
+      0.2044
      ],
      "sujets": 303
     }
    },
    "tirage2": {
-    "auc": 0.7123,
+    "auc": 0.7429,
     "sujets": 303,
     "ic95": [
-     0.6999,
-     0.7246
+     0.7297,
+     0.7561
     ],
     "delta": {
-     "moyenne": 0.1483,
+     "moyenne": 0.1789,
      "ic95": [
-      0.1337,
-      0.1626
+      0.1638,
+      0.1947
      ],
      "sujets": 303
     }
    },
-   "moyenne_tirages": 0.7132
+   "moyenne_tirages": 0.7457
   }
  },
  "abstention": {
   "valence": {
    "tirage0": {
-    "0.25": 0.8425,
-    "0.5": 0.82,
-    "0.75": 0.7788,
-    "1.0": 0.7307
+    "0.25": 0.8555,
+    "0.5": 0.842,
+    "0.75": 0.7955,
+    "1.0": 0.7475
    },
    "tirage1": {
-    "0.25": 0.8145,
-    "0.5": 0.7269,
-    "0.75": 0.6882,
-    "1.0": 0.6714
+    "0.25": 0.8257,
+    "0.5": 0.7684,
+    "0.75": 0.7243,
+    "1.0": 0.6888
    },
    "tirage2": {
-    "0.25": 0.8713,
-    "0.5": 0.8171,
-    "0.75": 0.7644,
-    "1.0": 0.723
+    "0.25": 0.8762,
+    "0.5": 0.8332,
+    "0.75": 0.7791,
+    "1.0": 0.7292
    }
   },
   "arousal": {
    "tirage0": {
-    "0.25": 0.8045,
-    "0.5": 0.7639,
-    "0.75": 0.7404,
-    "1.0": 0.7221
+    "0.25": 0.8282,
+    "0.5": 0.7942,
+    "0.75": 0.7665,
+    "1.0": 0.7438
    },
    "tirage1": {
-    "0.25": 0.8145,
-    "0.5": 0.7605,
-    "0.75": 0.7347,
-    "1.0": 0.7052
+    "0.25": 0.8355,
+    "0.5": 0.8,
+    "0.75": 0.7801,
+    "1.0": 0.7503
    },
    "tirage2": {
-    "0.25": 0.7943,
-    "0.5": 0.7488,
-    "0.75": 0.7341,
-    "1.0": 0.7123
+    "0.25": 0.8295,
+    "0.5": 0.7932,
+    "0.75": 0.7703,
+    "1.0": 0.7429
    }
   }
  },
  "regles": {
   "valence": {
-   "fiables": 86,
+   "fiables": 97,
    "fiables_par_source": {
-    "foule": 31,
-    "theme": 30,
-    "soi": 25
+    "foule": 36,
+    "theme": 34,
+    "soi": 27
    },
    "top": [
     {
-     "regle": "SI foule du thème : EEG alpha relatif est élevée ALORS agréable",
+     "regle": "SI foule du thème : EEG alpha relatif ↑ ALORS agréable",
      "auc_moyenne": 0.6954,
      "stabilite": 1.0,
-     "poids": 0.021,
+     "poids": 0.0185,
      "fiable": true
     },
     {
-     "regle": "SI foule du thème : EEG delta frontal est élevée ALORS désagréable",
+     "regle": "SI foule du thème : EEG delta frontal ↑ ALORS désagréable",
      "auc_moyenne": 0.671,
      "stabilite": 1.0,
-     "poids": 0.031,
+     "poids": 0.0277,
      "fiable": true
     },
     {
-     "regle": "SI foule du thème : EEG delta relatif est élevée ALORS désagréable",
+     "regle": "SI foule du thème : EEG delta relatif ↑ ALORS désagréable",
      "auc_moyenne": 0.6706,
      "stabilite": 1.0,
-     "poids": 0.0192,
+     "poids": 0.0162,
      "fiable": true
     },
     {
-     "regle": "SI foule du thème : EEG rapport bêta/alpha postérieur est élevée ALORS désagréable",
+     "regle": "SI foule du thème : EEG bêta frontal ↑ ALORS désagréable",
      "auc_moyenne": 0.6655,
      "stabilite": 1.0,
-     "poids": 0.0272,
+     "poids": 0.0379,
      "fiable": true
     },
     {
-     "regle": "SI foule du thème : EEG bêta frontal est élevée ALORS désagréable",
+     "regle": "SI foule du thème : EEG rapport bêta/alpha postérieur ↑ ALORS désagréable",
      "auc_moyenne": 0.6655,
      "stabilite": 1.0,
-     "poids": 0.0386,
+     "poids": 0.0252,
      "fiable": true
     },
     {
-     "regle": "SI foule du thème : EEG thêta relatif est élevée ALORS agréable",
+     "regle": "SI foule du thème : EEG thêta relatif ↑ ALORS agréable",
      "auc_moyenne": 0.6544,
      "stabilite": 1.0,
-     "poids": 0.0187,
+     "poids": 0.0223,
      "fiable": true
     },
     {
-     "regle": "SI foule du thème : EEG gamma frontal est élevée ALORS désagréable",
+     "regle": "SI foule du thème : EEG gamma frontal ↑ ALORS désagréable",
      "auc_moyenne": 0.6452,
      "stabilite": 1.0,
-     "poids": 0.0199,
+     "poids": 0.0198,
      "fiable": true
     },
     {
-     "regle": "SI foule de la vidéo : EEG alpha relatif est élevée ALORS agréable",
+     "regle": "SI foule de la vidéo : EEG alpha relatif ↑ ALORS agréable",
      "auc_moyenne": 0.644,
      "stabilite": 1.0,
-     "poids": 0.0105,
+     "poids": 0.0097,
      "fiable": true
     },
     {
-     "regle": "SI foule du thème : conductance cutanée (variabilité) est élevée ALORS désagréable",
+     "regle": "SI foule du thème : conductance cutanée (variabilité) ↑ ALORS désagréable",
      "auc_moyenne": 0.6347,
-     "stabilite": 1.0,
-     "poids": 0.0106,
-     "fiable": true
-    },
-    {
-     "regle": "SI foule de la vidéo : EEG delta frontal est élevée ALORS désagréable",
-     "auc_moyenne": 0.6345,
-     "stabilite": 1.0,
-     "poids": 0.0194,
-     "fiable": true
-    }
-   ]
-  },
-  "arousal": {
-   "fiables": 83,
-   "fiables_par_source": {
-    "foule": 33,
-    "theme": 32,
-    "soi": 18
-   },
-   "top": [
-    {
-     "regle": "SI foule du thème : conductance cutanée phasique (fin d’extrait) est élevée ALORS activation forte",
-     "auc_moyenne": 0.6851,
-     "stabilite": 1.0,
-     "poids": 0.0305,
-     "fiable": true
-    },
-    {
-     "regle": "SI foule du thème : conductance cutanée phasique est élevée ALORS activation forte",
-     "auc_moyenne": 0.6826,
-     "stabilite": 1.0,
-     "poids": 0.0229,
-     "fiable": true
-    },
-    {
-     "regle": "SI foule du thème : EEG alpha temporal est élevée ALORS calme",
-     "auc_moyenne": 0.6688,
-     "stabilite": 1.0,
-     "poids": 0.0418,
-     "fiable": true
-    },
-    {
-     "regle": "SI foule de la vidéo : conductance cutanée phasique (fin d’extrait) est élevée ALORS activation forte",
-     "auc_moyenne": 0.6677,
-     "stabilite": 1.0,
-     "poids": 0.0216,
-     "fiable": true
-    },
-    {
-     "regle": "SI foule du thème : conductance cutanée (variabilité) est élevée ALORS activation forte",
-     "auc_moyenne": 0.6626,
      "stabilite": 1.0,
      "poids": 0.0087,
      "fiable": true
     },
     {
-     "regle": "SI foule du thème : EEG alpha central est élevée ALORS calme",
+     "regle": "SI foule de la vidéo : EEG delta frontal ↑ ALORS désagréable",
+     "auc_moyenne": 0.6345,
+     "stabilite": 1.0,
+     "poids": 0.0182,
+     "fiable": true
+    }
+   ]
+  },
+  "arousal": {
+   "fiables": 94,
+   "fiables_par_source": {
+    "foule": 37,
+    "theme": 36,
+    "soi": 21
+   },
+   "top": [
+    {
+     "regle": "SI foule du thème : clignements ↑ ALORS calme",
+     "auc_moyenne": 0.697,
+     "stabilite": 1.0,
+     "poids": 0.0435,
+     "fiable": true
+    },
+    {
+     "regle": "SI foule du thème : conductance cutanée phasique (fin d’extrait) ↑ ALORS activation forte",
+     "auc_moyenne": 0.6851,
+     "stabilite": 1.0,
+     "poids": 0.0226,
+     "fiable": true
+    },
+    {
+     "regle": "SI foule du thème : conductance cutanée phasique ↑ ALORS activation forte",
+     "auc_moyenne": 0.6826,
+     "stabilite": 1.0,
+     "poids": 0.0173,
+     "fiable": true
+    },
+    {
+     "regle": "SI foule du thème : réponse cutanée (pic pendant la vidéo) ↑ ALORS activation forte",
+     "auc_moyenne": 0.6803,
+     "stabilite": 1.0,
+     "poids": 0.0094,
+     "fiable": true
+    },
+    {
+     "regle": "SI foule du thème : rafale de clignements (≥ 3 en 3 s) ↑ ALORS calme",
+     "auc_moyenne": 0.679,
+     "stabilite": 1.0,
+     "poids": 0.0337,
+     "fiable": true
+    },
+    {
+     "regle": "SI foule du thème : EEG alpha temporal ↑ ALORS calme",
+     "auc_moyenne": 0.6688,
+     "stabilite": 1.0,
+     "poids": 0.0316,
+     "fiable": true
+    },
+    {
+     "regle": "SI foule de la vidéo : conductance cutanée phasique (fin d’extrait) ↑ ALORS activation forte",
+     "auc_moyenne": 0.6677,
+     "stabilite": 1.0,
+     "poids": 0.0169,
+     "fiable": true
+    },
+    {
+     "regle": "SI foule du thème : conductance cutanée (variabilité) ↑ ALORS activation forte",
+     "auc_moyenne": 0.6626,
+     "stabilite": 1.0,
+     "poids": 0.0077,
+     "fiable": true
+    },
+    {
+     "regle": "SI foule de la vidéo : clignements ↑ ALORS calme",
+     "auc_moyenne": 0.6618,
+     "stabilite": 1.0,
+     "poids": 0.0282,
+     "fiable": true
+    },
+    {
+     "regle": "SI foule du thème : EEG alpha central ↑ ALORS calme",
      "auc_moyenne": 0.6538,
      "stabilite": 1.0,
-     "poids": 0.0249,
-     "fiable": true
-    },
-    {
-     "regle": "SI foule du thème : conductance cutanée (variabilité) (fin d’extrait) est élevée ALORS activation forte",
-     "auc_moyenne": 0.6536,
-     "stabilite": 1.0,
-     "poids": 0.0119,
-     "fiable": true
-    },
-    {
-     "regle": "SI foule de la vidéo : conductance cutanée phasique est élevée ALORS activation forte",
-     "auc_moyenne": 0.6513,
-     "stabilite": 1.0,
-     "poids": 0.0126,
-     "fiable": true
-    },
-    {
-     "regle": "SI foule du thème : conductance cutanée (pente) est élevée ALORS activation forte",
-     "auc_moyenne": 0.6457,
-     "stabilite": 1.0,
-     "poids": 0.0108,
-     "fiable": true
-    },
-    {
-     "regle": "SI foule de la vidéo : EEG alpha temporal est élevée ALORS calme",
-     "auc_moyenne": 0.6453,
-     "stabilite": 1.0,
-     "poids": 0.025,
+     "poids": 0.0181,
      "fiable": true
     }
    ]
   }
  },
- "temps_s": 121.6
+ "apport_gates": {
+  "valence": {
+   "tirage0": {
+    "moyenne": 0.0168,
+    "ic95": [
+     0.0138,
+     0.0197
+    ],
+    "sujets": 304
+   },
+   "tirage1": {
+    "moyenne": 0.0174,
+    "ic95": [
+     0.0142,
+     0.0205
+    ],
+    "sujets": 304
+   },
+   "tirage2": {
+    "moyenne": 0.0061,
+    "ic95": [
+     0.0034,
+     0.0087
+    ],
+    "sujets": 304
+   }
+  },
+  "arousal": {
+   "tirage0": {
+    "moyenne": 0.0217,
+    "ic95": [
+     0.0161,
+     0.0274
+    ],
+    "sujets": 303
+   },
+   "tirage1": {
+    "moyenne": 0.0451,
+    "ic95": [
+     0.0382,
+     0.0516
+    ],
+    "sujets": 303
+   },
+   "tirage2": {
+    "moyenne": 0.0306,
+    "ic95": [
+     0.0255,
+     0.0357
+    ],
+    "sujets": 303
+   }
+  }
+ },
+ "temps_s": 134.2
 }
