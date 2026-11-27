@@ -2,6 +2,8 @@
 
 Université Paris-Saclay · 2–30 novembre 2026 · [hackathon.habs.ai](https://hackathon.habs.ai/)
 
+**Équipe** : Noureddine Mohammedi, Youssef El Otmani, Sukhjot Kaur, Bilal Mokeddem
+
 **Question.** Peut-on prédire si une vidéo est vécue comme agréable ou non (valence), activante ou calme (arousal), à
 partir de l'EEG, du cœur, de la peau, de la respiration et des clignements, **en montrant pour chaque prédiction quelles
 règles physiologiques l'ont produite et à quel point chacune est fiable** ?
@@ -168,6 +170,8 @@ resultats/                      agrégats du run officiel : métriques, tables d
 ```
 
 ## Contributions
+
+Équipe : Noureddine Mohammedi, Youssef El Otmani, Sukhjot Kaur, Bilal Mokeddem.
 
 - **Youssef El Otmani** : job gates (`gates/`, `docs/GATES_JOB.md`) — variation de fréquence cardiaque, conductance et
   réponse cutanée avec contrôle qualité du capteur, détection des clignements sur Fp1/Fp2 bruts. Ses signaux sont intégrés
