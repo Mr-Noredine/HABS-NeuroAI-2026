@@ -90,6 +90,37 @@ fiables dans leur sens, mais faibles. Ce sont les mêmes règles que chez la fou
 > (+0,044) ; foule du thème : EEG rapport thêta/bêta frontal (+0,038) ; foule du thème : respiration lente (fin
 > d'extrait) (+0,036). Pour « désagréable » : foule du thème : EEG gamma relatif (−0,048) ; …
 
+## Ce qu'on a réussi pendant le hackathon
+
+AUC par sujet (hasard = 0,5), sans fuite. **Confirmé** : critère écrit avant le calcul, testé sur des données non utilisées pour le
+concevoir. **Exploratoire** : mesuré sur des données déjà vues. L'historique complet du code est dans l'étiquette
+`archive-avant-nettoyage`.
+
+| Réussite | Résultat | Statut |
+|---|---|---|
+| Arousal par une théorie experte écrite avant le run (montée de la conductance, FC, alpha postérieur), 281 participants jamais vus | 0,532, p = 0,005 | confirmé (9 nov.) |
+| Valence par une ridge sur le corps propre, 281 participants jamais vus | 0,558, p = 0,005 | confirmé (9 nov.) |
+| Réseau hybride + couche NOESIS, face à la théorie experte et à la ridge | +0,023 [0,009 ; 0,038] et +0,013 [0,004 ; 0,022] | confirmé (9 nov.) |
+| La foule plutôt que le corps propre, sur des thèmes jamais vus | 0,560 → 0,706 / 0,682 | critère atteint (23 nov.) |
+| Plus la foule est grande, plus c'est juste | 0,54 avec 1 autre spectateur → 0,65 avec 64 | exploratoire |
+| Foule du thème et modèles EEG spectraux | 0,763 / 0,701 | exploratoire |
+| Décalage en échelle brute (S2) | 0,759 / 0,703, gain IC > 0 | critère atteint (24 nov.) |
+| NOESIS-X avec témoignages neuronaux (meilleur score, tirage 0) | **0,775 / 0,730** | critère atteint (25 nov.) |
+| **NOESIS-Trace, 100 % traçable** (moyenne de 3 tirages) | 0,708 / 0,713 ; arousal meilleur que la boîte noire sur les 3 | exploratoire |
+| Règles physiologiques fiables | 86 (valence), 83 (arousal) | critère fixé avant le run |
+| Abstention sur les cas nets (1 sur 2, puis 1 sur 4) | 0,788 / 0,758, puis 0,843 / 0,804 | exploratoire |
+| Mêmes règles dans un seul corps et dans la foule | même sens dans 48/48 cellules | exploratoire |
+| Capteurs de peau défaillants repérés | 5 participants sur 23 (P026 plat à 1,000 µS) | découverte |
+| Unité de la conductance (µS annoncés, µV stockés) | trouvée, corrigée, confirmée par les organisateurs | découverte |
+| Les 12 émotions officielles découlent des notes et des mots | reconstruites à 95,1 % ; avec valence et arousal seuls, plafond 41 % | découverte |
+| Fuite par les notes des autres spectateurs | repérée et corrigée (0,826 annoncé → 0,763 réel), test ajouté | méthode |
+| Fuite de second ordre dans une couche de fusion | repérée par audit (0,594 → 0,449) | méthode |
+| Dépôt propre et reproductible | −13 662 lignes ; run officiel 221 s ; extraction identique à l'octet ; tests en 6 s | ingénierie |
+
+Ce que le projet ne fait pas : nommer une émotion parmi 12 à partir du corps. Même avec les vraies notes de valence et d'arousal,
+on plafonne à 41 %, car plusieurs émotions partagent la même zone de la carte et ce sont les mots de la personne qui les
+départagent.
+
 ## Reproduire
 
 ```bash
