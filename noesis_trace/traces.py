@@ -24,7 +24,11 @@ _PHYSIO = {"ecg_bpm": "fréquence cardiaque", "ecg_rr_variability": "variabilit�
            "resp_std": "amplitude respiratoire", "resp_slow_power": "respiration lente",
            "eeg_alpha_asymmetry": "EEG asymétrie alpha frontale", "eeg_alpha_asymmetry_pairs": "EEG asymétrie alpha (paires)",
            "eeg_theta_beta_frontal": "EEG rapport thêta/bêta frontal",
-           "eeg_beta_alpha_posterior": "EEG rapport bêta/alpha postérieur"}
+           "eeg_beta_alpha_posterior": "EEG rapport bêta/alpha postérieur",
+           # signaux gates de Youssef El Otmani (noesis_trace/signaux_gates.py)
+           "gates_hr_delta": "fréquence cardiaque, vidéo moins avant", "gates_gsr_level_uS": "conductance avant la vidéo",
+           "gates_gsr_peak_uS": "réponse cutanée (pic pendant la vidéo)", "gates_blink_count": "clignements",
+           "gates_blink_burst": "rafale de clignements (≥ 3 en 3 s)"}
 
 
 def robust_z(x: np.ndarray, people: np.ndarray) -> np.ndarray:

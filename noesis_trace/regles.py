@@ -1,6 +1,6 @@
 """Règles physiologiques et leur fiabilité, mesurée hors échantillon ; explication de chaque prédiction.
 
-Règle de la trace j : « SI la trace j est haute ALORS pôle haut » (ou « pôle bas » si elle joue à l'inverse). Le sens est
+Règle de la trace j : « SI trace j ↑ ALORS pôle haut » (ou « pôle bas » si elle joue à l'inverse). Le sens est
 appris dans chaque cellule sur son seul entraînement (signe de la corrélation trace-note), puis la règle seule classe
 les essais de test (participants et thèmes jamais vus). Fiabilité rapportée :
 - auc : AUC moyenne par sujet de la règle seule sur les tests, par tirage, avec IC 95 % ;
@@ -52,7 +52,7 @@ def reliability(names: list[str], per_split: list[dict], weights: np.ndarray) ->
 
 def rule_text(row: pd.Series, target: str) -> str:
     haut, bas = POLES[target]
-    return f"SI {row.description} est élevée ALORS {haut if row.sens == 'haut' else bas}"
+    return f"SI {row.description} ↑ ALORS {haut if row.sens == 'haut' else bas}"
 
 
 def evaluate_rules(x: np.ndarray, rating: np.ndarray, y: np.ndarray, people: np.ndarray, f_: np.ndarray,

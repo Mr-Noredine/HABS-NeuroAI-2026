@@ -12,6 +12,7 @@ from noesis_trace.modele import cross_fit, reading
 from noesis_trace.pipeline import analyse
 from noesis_trace.protocole import THEME_GROUPS, load_table, participant_fold, theme_groups
 from noesis_trace.regles import rule_scores
+from noesis_trace.signaux_gates import GATES, gates_traces, load_gates
 from noesis_trace.traces import perceive
 
 
@@ -26,6 +27,7 @@ def synthetic(n_people=16, n_themes=8, seed=0) -> pd.DataFrame:
             feat[0] += 1.5 * e
             feat[1] -= 1.0 * e
             rows.append({"participant": f"P{p:03d}", "recording": f"P{p:03d}_day-1_task-emotion-video", "video": v,
+                         "marker": 10000 + len(rows),
                          "rating_valence": float(np.clip(np.round(5 + 2 * e + rng.normal()), 1, 9)),
                          "rating_arousal": float(np.clip(np.round(5 - 2 * e + rng.normal()), 1, 9)),
                          **dict(zip(NN_FEATURES, feat))})
@@ -111,6 +113,29 @@ class TraceTests(unittest.TestCase):
         line = json.loads((out / "explications_valence.jsonl").open(encoding="utf-8").readline())
         self.assertIn(line["verdict"], ("agréable", "désagréable"))
         self.assertTrue(line["texte"].startswith("valence : "))
+
+    def test_youssef_gates_signals_are_merged_and_scored(self):
+        """Signaux gates (job de Youssef) : alignés sur la table, sans note, ajoutés au modèle et aux règles."""
+        rng = np.random.default_rng(3)
+        tab = pd.read_csv(self.table, sep="\t")
+        effect = self.d.rating_arousal.to_numpy(float) - 5
+        g = pd.DataFrame({"pid": tab.participant, "day": 1, "marker": tab.marker, "video": tab.video, "onset_s": 0.0,
+                          "gsr_valid": 1.0, **{k: rng.normal(size=len(tab)) for k in GATES}})
+        g["blink_count"] = 5 - effect + rng.normal(size=len(tab))           # moins de clignements quand c'est agité
+        gfile = Path(self.tmp.name) / "gates_all.csv.gz"
+        g.iloc[::-1].to_csv(gfile, index=False, compression="gzip")           # ordre différent : l'appariement doit suivre
+        m = load_gates(gfile, self.table)
+        np.testing.assert_array_equal(m.marker.to_numpy(), tab.drop_duplicates(["participant", "recording", "video"]).marker)
+        xg, names = gates_traces(m, self.people, self.d.video.to_numpy(), self.d.theme.to_numpy())
+        self.assertEqual(xg.shape, (len(self.d), 15))
+        out = Path(self.tmp.name) / "out_gates"
+        res = analyse(self.table, out, gfile, log=lambda *a, **k: None)
+        self.assertEqual(res["protocole"]["traces"], 156)
+        self.assertIn("apport_gates", res)
+        rules = pd.read_csv(out / "regles_arousal.tsv", sep="\t")
+        blink = rules[rules.trace == "theme__gates_blink_count"].iloc[0]
+        self.assertEqual(blink.sens, "bas")
+        self.assertGreater(blink.auc_moyenne, .6)
 
 
 if __name__ == "__main__":

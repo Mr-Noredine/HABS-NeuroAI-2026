@@ -3,7 +3,8 @@
 GPU HABS : run(data_dir, out_dir) (appelé par process.py). Rejeu local d'une table déjà extraite :
     python -m noesis_trace --table rated_features.tsv --out out/trace
 Sorties : metrics.json, regles_<cible>.tsv, explications_<cible>.jsonl (tirage 0), predictions.tsv,
-fig_regles.png, fig_sources.png, status.json.
+fig_regles.png, fig_sources.png, status.json. Avec les signaux gates de Youssef El Otmani (gates/, gates_all.csv.gz),
+le modèle final lit 156 traces : nos 141 et ses 15 (fréquence cardiaque, réponse cutanée, clignements).
 """
 from __future__ import annotations
 
@@ -19,11 +20,15 @@ from noesis_trace.modele import ALPHA, cross_fit, reading
 from noesis_trace.protocole import (TARGETS, THEME_SPLITS, load_table, participant_fold, subject_aucs, summary,
                                     theme_groups)
 from noesis_trace.regles import evaluate_rules, explain, reliability, rule_text
+from noesis_trace.signaux_gates import gates_traces, load_gates
 from noesis_trace.traces import perceive, source
 
-SOURCE_SETS = {"corps": ("soi",), "foule_video": ("foule",), "foule_theme": ("theme",), "foule": ("foule", "theme"),
-               "tout": ("soi", "foule", "theme")}
-MODELE = "tout"                                   # modèle final : les 141 traces
+# Ensembles de traces comparés : (sources, familles). Famille « mesures » = nos 47 mesures, « gates » = signaux de Youssef.
+SOURCE_SETS = {"corps": (("soi",), ("mesures",)), "foule_video": (("foule",), ("mesures",)),
+               "foule_theme": (("theme",), ("mesures",)), "foule": (("foule", "theme"), ("mesures",)),
+               "trace141": (("soi", "foule", "theme"), ("mesures",)), "gates": (("soi", "foule", "theme"), ("gates",)),
+               "tout": (("soi", "foule", "theme"), ("mesures", "gates"))}
+MODELE = "tout"                                   # modèle final : toutes les traces (141, + 15 gates si présents)
 
 
 def _json(o):
@@ -36,13 +41,19 @@ def _json(o):
     return o
 
 
-def analyse(table: Path, out: Path, log=print) -> dict:
+def analyse(table: Path, out: Path, gates: Path | None = None, log=print) -> dict:
     t0 = time.monotonic()
     out.mkdir(parents=True, exist_ok=True)
     d = load_table(table)
     people, f_ = d.participant.to_numpy(), participant_fold(d)
     facts, names = perceive(d)
     x = facts[names].to_numpy(float)
+    family = ["mesures"] * len(names)
+    if gates is not None and Path(gates).is_file():
+        xg, gnames = gates_traces(load_gates(Path(gates), table), people, d.video.to_numpy(), d.theme.to_numpy())
+        x, names, family = np.column_stack([x, xg]), names + gnames, family + ["gates"] * len(gnames)
+    family = np.array(family)
+    sets = {k: v for k, v in SOURCE_SETS.items() if np.isin(family, v[1]).any()}
     src = np.array([source(n) for n in names])
     res = {"protocole": {"essais": len(d), "participants": int(d.participant.nunique()), "videos": int(d.video.nunique()),
                          "themes": int(d.theme.nunique()), "traces": len(names), "alpha": ALPHA, "tirages": THEME_SPLITS,
@@ -51,11 +62,11 @@ def analyse(table: Path, out: Path, log=print) -> dict:
     pred = d[["participant", "recording", "video", "theme"]].copy()
     for tg in TARGETS:
         rating, y = d[f"rating_{tg}"].to_numpy(float), d[f"y_{tg}"].to_numpy(float)
-        per_split, weights, per_model = [], [], {k: [] for k in SOURCE_SETS}
+        per_split, weights, per_model = [], [], {k: [] for k in sets}
         for split in range(THEME_SPLITS):
             g_ = theme_groups(d.theme.to_numpy(), split)
-            for name, keep in SOURCE_SETS.items():
-                m = np.isin(src, keep)
+            for name, (keep, fams) in sets.items():
+                m = np.isin(src, keep) & np.isin(family, fams)
                 fitd = cross_fit(x[:, m], rating, people, f_, g_)
                 idx = np.flatnonzero((fitd["cell"] >= 0) & np.isfinite(y))
                 per = subject_aucs(fitd["score"], y, people, idx)
@@ -67,6 +78,9 @@ def analyse(table: Path, out: Path, log=print) -> dict:
             weights.append((c / (c.sum(1, keepdims=True) + 1e-12))[final_idx].mean(0))
             rd = reading(final["contrib"], final["cell"])
             res["modele"].setdefault(tg, {})[f"tirage{split}"] = summary(per_model[MODELE][-1], per_model["corps"][-1])
+            if "gates" in sets:                      # apport des signaux de Youssef : tout (156) − nos 141
+                res.setdefault("apport_gates", {}).setdefault(tg, {})[f"tirage{split}"] = summary(
+                    per_model[MODELE][-1], per_model["trace141"][-1]).get("delta")
             ab = {}
             for cov in (0.25, 0.5, 0.75, 1.0):        # abstention : on ne garde que les marges les plus nettes
                 keep_i = []
@@ -85,7 +99,7 @@ def analyse(table: Path, out: Path, log=print) -> dict:
                                              **explain(final["contrib"][i], names, {k: v[i] for k, v in rd.items()},
                                                        tg, facts.n_foule[i])}, ensure_ascii=False) + "\n")
             log(f"[TRACE] {tg} tirage {split} : " + " | ".join(
-                f"{k} {res['sources'][tg][k][f'tirage{split}']['auc']}" for k in SOURCE_SETS), flush=True)
+                f"{k} {res['sources'][tg][k][f'tirage{split}']['auc']}" for k in sets), flush=True)
         res["modele"][tg]["moyenne_tirages"] = round(float(np.mean(
             [res["modele"][tg][f"tirage{s}"]["auc"] for s in range(THEME_SPLITS)])), 4)
         rel = reliability(names, per_split, np.mean(weights, 0))
@@ -108,7 +122,7 @@ def figures(res: dict, out: Path) -> None:
     short = {"corps propre : ": "corps · ", "foule de la vidéo : ": "foule vidéo · ", "foule du thème : ": "foule thème · "}
 
     def label(r):
-        s = r.regle.replace("SI ", "").replace(" est élevée ALORS ", " ↑ → ")
+        s = r.regle.replace("SI ", "").replace(" ↑ ALORS ", " ↑ → ")
         for a, b in short.items():
             s = s.replace(a, b)
         return s
@@ -129,15 +143,17 @@ def figures(res: dict, out: Path) -> None:
     fig.tight_layout(rect=(0, .04, 1, 1))
     fig.savefig(out / "fig_regles.png", dpi=180)
     plt.close(fig)
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-    labels = {"corps": "corps propre (47)", "foule_video": "foule vidéo (47)", "foule_theme": "foule thème (47)",
-              "foule": "foule (94)", "tout": "tout (141)"}
+    fig, ax = plt.subplots(figsize=(9.5, 4.5))
+    present = [s for s in SOURCE_SETS if s in res["sources"][TARGETS[0]]]
+    labels = {"corps": "corps propre\n(47)", "foule_video": "foule vidéo\n(47)", "foule_theme": "foule thème\n(47)",
+              "foule": "foule\n(94)", "trace141": "nos mesures\n(141)", "gates": "gates, Youssef\n(15)",
+              "tout": f"tout\n({res['protocole']['traces']})"}
     for k, tg in enumerate(TARGETS):
-        vals = [[res["sources"][tg][s][f"tirage{i}"]["auc"] for i in range(THEME_SPLITS)] for s in SOURCE_SETS]
-        pos = np.arange(len(SOURCE_SETS)) + (k - .5) * .38
+        vals = [[res["sources"][tg][s][f"tirage{i}"]["auc"] for i in range(THEME_SPLITS)] for s in present]
+        pos = np.arange(len(present)) + (k - .5) * .38
         ax.bar(pos, [np.mean(v) - .5 for v in vals], .36, bottom=.5, label=tg,
                yerr=[[np.mean(v) - min(v) for v in vals], [max(v) - np.mean(v) for v in vals]], capsize=3)
-    ax.set_xticks(range(len(SOURCE_SETS)), [labels[s] for s in SOURCE_SETS], fontsize=8)
+    ax.set_xticks(range(len(present)), [labels[s] for s in present], fontsize=8)
     ax.axhline(.5, color="k", lw=.8)
     ax.set_ylabel("AUC par sujet (moyenne et étendue des 3 tirages)")
     ax.set_title("Ce qui porte la prédiction : sources de traces")
@@ -192,8 +208,16 @@ def run(data_dir: Path, out_dir: Path) -> None:
     t0 = time.monotonic()
     table = extract(data_dir, out_dir)
     print(f"[TRACE] extraction {time.monotonic() - t0:.0f} s", flush=True)
-    res = analyse(table, out_dir)
+    gates = out_dir / "gates_all.csv.gz"
+    try:                                          # signaux gates de Youssef El Otmani (gates/extract.py)
+        from gates.extract import run as run_gates
+        run_gates(data_dir, out_dir, shard="0/1", budget_min=20)
+        print(f"[TRACE] gates {time.monotonic() - t0:.0f} s", flush=True)
+    except Exception as exc:                      # le modèle reste valable sur les 141 traces
+        print(f"[TRACE] gates indisponibles : {exc!r}", flush=True)
+    res = analyse(table, out_dir, gates if gates.is_file() else None)
     (out_dir / "status.json").write_text(json.dumps(
         {"status": "COMPLETE", "secondes": round(time.monotonic() - t0, 1),
+         "traces": res["protocole"]["traces"],
          "auc_moyenne_tirages": {tg: res["modele"][tg]["moyenne_tirages"] for tg in TARGETS},
          "regles_fiables": {tg: res["regles"][tg]["fiables"] for tg in TARGETS}}, ensure_ascii=False))

@@ -10,7 +10,8 @@ def main():
     source=Path(__file__).resolve().parent.parent
     required=['process.py','noesis_trace/__init__.py','noesis_trace/extraction.py','noesis_trace/traces.py',
               'noesis_trace/protocole.py','noesis_trace/modele.py','noesis_trace/regles.py',
-              'noesis_trace/pipeline.py','tests/test_noesis_trace.py']
+              'noesis_trace/pipeline.py','noesis_trace/signaux_gates.py','gates/extract.py',
+              'tests/test_noesis_trace.py']
     with tempfile.TemporaryDirectory(prefix='habs-submission-') as name:
         temporary=Path(name);archive=temporary/'source.tar';unpacked=temporary/'source';unpacked.mkdir()
         with archive.open('wb') as stream:
