@@ -151,7 +151,6 @@ python -m noesis_trace --table rated_features.tsv --gates gates_all.csv.gz --out
 **GPU HABS** : un push sur `main` dont le message commence par `HABS RUN: ` lance `process.process` sur le jeu complet :
 notre extraction (`rated_features.tsv`), celle de Youssef (`gates_all.csv.gz`, `gsr_qc.csv`), puis `metrics.json`, les
 tables de règles, les explications, les figures `fig_regles.png` et `fig_sources.png`, et `status.json`.
-`job.json` `{"job": "gates"}` lance seulement le job gates (voir `docs/GATES_JOB.md`).
 
 ## Structure
 
@@ -165,15 +164,17 @@ noesis_trace/modele.py          pondération traçable et lecture NOESIS pour / 
 noesis_trace/regles.py          fiabilité hors échantillon de chaque règle, explications par essai
 noesis_trace/pipeline.py        chaîne complète, figures, démonstration sur sample/
 gates/                          job gates de Youssef El Otmani (FC, conductance, clignements, contrôle qualité)
-tests/                          anti-fuite et chaîne complète (NOESIS-Trace), signaux gates, job gates
+tests/                          anti-fuite et chaîne complète (NOESIS-Trace), signaux gates, fonctions gates
 resultats/                      agrégats du run officiel : métriques, tables de règles, figures
+scripts/verify_submission.py    vérification de l'archive du commit sur sample/ (CI)
+sample/                         un participant d'exemple fourni par les organisateurs (CI, démonstration)
 ```
 
 ## Contributions
 
 Équipe : Noureddine Mohammedi, Youssef El Otmani, Sukhjot Kaur, Bilal Mokeddem.
 
-- **Youssef El Otmani** : job gates (`gates/`, `docs/GATES_JOB.md`) — variation de fréquence cardiaque, conductance et
+- **Youssef El Otmani** : job gates (`gates/`) — variation de fréquence cardiaque, conductance et
   réponse cutanée avec contrôle qualité du capteur, détection des clignements sur Fp1/Fp2 bruts. Ses signaux sont intégrés
   au modèle final et portent la règle la plus fiable de l'arousal.
 

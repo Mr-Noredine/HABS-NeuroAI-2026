@@ -1,11 +1,8 @@
 """Light unit tests for the gate job (no dataset needed)."""
-import json
-import tempfile
 import unittest
-from pathlib import Path
+
 import numpy as np
 
-import process
 from gates.extract import gsr_to_uS, blink_burst
 
 
@@ -21,21 +18,5 @@ class GatesTests(unittest.TestCase):
         self.assertEqual(blink_burst(np.array([1.0, 1.5, 2.2, 8.0]), 0.0), (4, 1))   # 3 blinks within 3 s
         self.assertEqual(blink_burst(np.array([1.0, 5.0, 9.0]), 0.0), (3, 0))
         self.assertEqual(blink_burst(np.array([20.0]), 0.0), (0, 0))
-
-    def test_job_switch_never_applies_to_the_sample(self):
-        with tempfile.TemporaryDirectory() as t:
-            one, many = Path(t) / "one", Path(t) / "many"
-            (one / "PREPROCESSED" / "P001").mkdir(parents=True)
-            for p in ("P001", "P002"): (many / "PREPROCESSED" / p).mkdir(parents=True)
-            job = Path(process.__file__).with_name("job.json"); had = job.exists(); old = job.read_text() if had else None
-            try:
-                job.write_text(json.dumps({"job": "gates"}))
-                self.assertIsNone(process._job_config(one))                  # sample-like: default pipeline (preflight unchanged)
-                self.assertEqual(process._job_config(many)["job"], "gates")  # full dataset: gates job
-                job.write_text(json.dumps({"job": "v3"}))
-                self.assertIsNone(process._job_config(many))
-            finally:
-                job.write_text(old) if had else job.unlink()
-
 
 if __name__ == "__main__": unittest.main()

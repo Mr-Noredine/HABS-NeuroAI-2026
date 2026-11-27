@@ -44,9 +44,6 @@ WORKERS = max(0, int(os.getenv("HABS_WORKERS", "0")))
 FOLDS = 4
 
 
-CHANNEL_SCREEN = False
-
-
 BANDS = {
     "delta": (1.0, 4.0),
     "theta": (4.0, 8.0),
@@ -223,15 +220,6 @@ def eeg_features(data: np.ndarray, names: list[str], fs: float) -> dict:
     p2p = np.ptp(clean, axis=1)
     result["eeg_bad_channel_fraction"] = float(np.mean(p2p > 350.0))
     result["eeg_flat_channel_fraction"] = float(np.mean(p2p < 0.5))
-    if CHANNEL_SCREEN:
-        # Les fractions ci-dessus décrivent TOUS les canaux ; les spectres ne
-        # sont calculés que sur les canaux plausibles (critère V30.2).
-        sd = clean.std(axis=1)
-        spread = np.percentile(clean, 99, axis=1) - np.percentile(clean, 1, axis=1)
-        keep = (sd >= .05) & (sd <= 150.0) & (spread < 450.0)
-        if keep.sum() < 4:
-            raise ValueError("moins de 4 canaux EEG plausibles après tri")
-        clean, names = clean[keep], [n for n, k in zip(names, keep) if k]
     reref = clean - np.median(clean, axis=0, keepdims=True)
     reref -= reref.mean(axis=1, keepdims=True)
     nperseg = min(reref.shape[1], max(256, round(2 * fs)))
