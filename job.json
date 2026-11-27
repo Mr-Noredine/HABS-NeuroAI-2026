@@ -1,1 +1,1 @@
-{"job": "ai", "workers": 32, "shard": "0/1", "budget_min": 50}
+{"job": "trace"}

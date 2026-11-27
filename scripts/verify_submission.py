@@ -8,9 +8,9 @@ import tempfile
 
 def main():
     source=Path(__file__).resolve().parent.parent
-    required=['process.py','habs/pipeline.py','habs/features.py','habs/learning.py',
-              'habs/reasoning.py','configs/full_clean.json','experiments/legacy.py',
-              'article/noesis_net.py','tests/test_habs_v3.py']
+    required=['process.py','noesis_trace/__init__.py','noesis_trace/extraction.py','noesis_trace/traces.py',
+              'noesis_trace/protocole.py','noesis_trace/modele.py','noesis_trace/regles.py',
+              'noesis_trace/pipeline.py','tests/test_noesis_trace.py']
     with tempfile.TemporaryDirectory(prefix='habs-submission-') as name:
         temporary=Path(name);archive=temporary/'source.tar';unpacked=temporary/'source';unpacked.mkdir()
         with archive.open('wb') as stream:
@@ -23,19 +23,14 @@ def main():
 import json
 import sys
 import process
-from habs.config import Config
-from habs.pipeline import __file__ as module_path
+from noesis_trace.pipeline import __file__ as module_path
 assert Path(module_path).resolve().is_relative_to(Path.cwd())
-config=Config.load()
-assert config.source=='PREPROCESSED' and config.target=='emotion'
-assert config.max_participants==config.max_trials==0
-assert config.budget_seconds<=3300
 process.process(Path(sys.argv[1]),Path('out/preflight'))
 status=json.loads(Path('out/preflight/status.json').read_text())
 assert status['status']=='DEMO_ONLY',status
 examples=json.loads(Path('out/preflight/sample_features.json').read_text())
 assert examples and examples[0]['features']
-print('Archive du commit : modules, configuration et lecture BDF vérifiés')
+print('Archive du commit : modules NOESIS-Trace et lecture BDF vérifiés')
 '''
         # sample/ is intentionally export-ignore; it belongs to the checkout,
         # while every Python module and the config must come from the archive.

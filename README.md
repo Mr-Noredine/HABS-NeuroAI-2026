@@ -1,147 +1,136 @@
-# HABS Neuro-AI Hackathon
+# NOESIS-Trace — une IA multimodale traçable de l'émotion (HABS Neuro-AI 2026)
 
-**Build advanced AI models on real EEG data and contribute to the next generation of neurotechnology.**
+Université Paris-Saclay · 2–30 novembre 2026 · [hackathon.habs.ai](https://hackathon.habs.ai/)
 
-Université Paris-Saclay · 2–30 November 2026 · [hackathon.habs.ai](https://hackathon.habs.ai/)
+**Question.** Peut-on prédire si une vidéo est vécue comme agréable ou non (valence), activante ou calme (arousal), à
+partir de l'EEG, du cœur, de la peau et de la respiration, **en montrant pour chaque prédiction quelles règles
+physiologiques l'ont produite et à quel point chacune est fiable** ?
 
-La version principale est maintenant le pipeline modulaire **HABS v3** :
-extraction temporelle PREPROCESSED, ridge EEG/multimodal, règles apprises,
-exceptions et point fixe NOESIS. Le profil GPU lit tous les participants et
-essais admissibles et vise les douze émotions. Configuration :
-[`configs/full_clean.json`](configs/full_clean.json) ; architecture et limites :
-[`docs/architecture/HABS_V3.md`](docs/architecture/HABS_V3.md).
+**Réponse courte.** Oui, pour des personnes et des thèmes vidéo jamais vus (AUC par sujet ≈ 0,71 dans les deux
+dimensions), à une condition : lire la physiologie **de la foule**, c'est-à-dire des autres spectateurs de la même vidéo.
+Le corps propre d'une personne, seul, reste faible (≈ 0,55). Chaque prédiction se décompose en arguments nommés, par
+exemple « la conductance cutanée phasique de la foule est élevée → activation forte », et chaque règle a une fiabilité
+mesurée hors échantillon.
 
-```bash
-python process.py --data sample --out out/sample_v3
-python process.py --data data --out out/v3 --config configs/full_clean.json
-python process.py --legacy --data data --out out/historical
-python -m unittest discover -s tests -q
+## Ce que fait le modèle
+
+```
+BDF (EEG 64 voies, ECG, GSR, respiration)
+  → 47 mesures par essai : puissances EEG par bande et région, rapports, asymétrie alpha, FC, RR, RMSSD,
+    conductance cutanée (niveau, variabilité, pente, phasique), respiration ; fenêtre d'extrait et fin d'extrait
+  → 141 traces nommées, sans aucune note :
+       corps propre   z robuste de la mesure chez la personne (médiane / MAD de tous ses essais)
+       foule vidéo    moyenne de ce z chez les AUTRES spectateurs de la même vidéo
+       foule thème    idem sur les 3 vidéos du thème
+  → pondération apprise (ridge, α = 1e4 fixé au développement) vers la note centrée-réduite par personne
+  → lecture NOESIS : chaque trace est un argument POUR (c = β·z > 0) ou CONTRE (c < 0) le pôle haut ;
+    score = C+ − C− (marge, limite de faible évidence de l'opérateur CDLFP) ; I_haut / I_bas en forme close
+  → sorties : verdict + 3 arguments les plus forts de chaque côté, et table de fiabilité de chaque règle
 ```
 
-Le workflow **HABS** vérifie les tests et l'archive du commit sur le sample avant
-de soumettre. Lancement GPU manuel, ou push sur `main` d'un commit dont le
-message commence explicitement par `HABS RUN: `. Les autres pushes ne lancent
-que les vérifications. Les graphes et résultats de chaque pli, ainsi que le
-graphe final de déploiement, sont conservés dans le répertoire de sortie HABS.
+Une seule étape est apprise : il n'y a ni couche d'empilement ni réseau boîte noire, donc aucun chemin de fuite de
+second ordre. Le modèle est entièrement lisible (141 poids nommés par cellule).
 
-You write `process.py`. Run it on your own machine against data you download, or
-send it to one of our H100s when you want one. **The GPU is optional** — a lot of
-good work in this hackathon will never need it.
+**Protocole anti-fuite.** 4 plis de participants × 4 groupes de thèmes = 16 cellules. Le modèle de la cellule (f, g)
+apprend sur les participants hors du pli f **et** les thèmes hors du groupe g. Les notes des vidéos testées ne servent
+jamais, ni celles de la personne testée, ni celles des autres spectateurs. 3 tirages des groupes de thèmes ; AUC
+moyenne par sujet (classement des vidéos d'une même personne), IC 95 % bootstrap. Les tests unitaires vérifient
+l'invariance aux notes des personnes testées et aux notes de tout le monde sur les vidéos tenues à part.
 
----
+## Résultats (304 participants, 20 227 essais, 252 vidéos, 84 thèmes)
 
-## 0 · Three accounts
+AUC par sujet, tirages 0 / 1 / 2 :
 
-All free, all quick. Make them before anything else.
+| Modèle | Valence | Arousal |
+|---|---|---|
+| **NOESIS-Trace (141 traces, traçable)** | **0,731 / 0,671 / 0,723** (moy. 0,708) | **0,722 / 0,705 / 0,712** (moy. 0,713) |
+| Corps propre seul (47 traces) | 0,558 / 0,540 / 0,554 | 0,567 / 0,562 / 0,564 |
+| Foule seule (94 traces) | 0,730 / 0,671 / 0,723 | 0,722 / 0,706 / 0,713 |
+| Référence boîte noire S2 + décalage (empilement de modèles, réseaux au tirage 0) | 0,762 / 0,670 / 0,731 | 0,702 / 0,695 / 0,694 |
 
-|   |   |
-| - | - |
-| [**GitHub**](https://github.com/signup) | Your team's code lives here, and it is what a GPU run is authorised against. |
-| [**Hugging Face**](https://huggingface.co/join) | Where you download the dataset from. |
-| [**Slack**](https://join.slack.com/t/habshackathon-pmd8697/shared_invite/zt-4ey1iblfn-pGBe0yROKQY0oAKBvCcn3w) | Mentors, announcements, and where your team key comes back. |
+- La foule apporte +0,17 (valence) et +0,16 (arousal) d'AUC sur le corps propre seul (IC excluant 0).
+- La traçabilité totale ne coûte rien en arousal (meilleure que la référence boîte noire aux 3 tirages) et
+  0,013 d'AUC en moyenne en valence.
+- **Abstention** : en ne gardant que les verdicts aux marges les plus nettes, l'AUC monte (tirage 0) de 0,731 à 0,820
+  (50 % des essais) et 0,843 (25 %) en valence, de 0,722 à 0,764 et 0,805 en arousal.
 
-## 1 · Setup, once
+### Les règles physiologiques fiables
 
-|   |   |
-| - | - |
-| **Copy this repo** | **Use this template** → *Create a new repository*. Call it anything, public or private. |
-| **Join Slack** | [**habshackathon.slack.com**](https://join.slack.com/t/habshackathon-pmd8697/shared_invite/zt-4ey1iblfn-pGBe0yROKQY0oAKBvCcn3w) — mentors, announcements and everyone else are there. |
-| **DM `@HABS Bot` your repo** | Send your repo link, or `your-name/your-repo`. One message per team. Your **team key** and **results link** come back in that DM. Tell us even if you never plan to use a GPU: it is also how we know where your results belong. |
-| **Paste the key** | In [`.github/workflows/submit.yml`](.github/workflows/submit.yml), replace `PASTE-YOUR-TEAM-KEY-HERE`, keeping the quotes. Only needed for GPU runs. |
+Une règle est « fiable » si son sens est le même dans au moins 90 % des 48 cellules et si, seule, elle classe les
+essais de test mieux que le hasard (borne basse de l'IC 95 % > 0,5) sur chacun des 3 tirages. Tables complètes :
+`regles_valence.tsv`, `regles_arousal.tsv`.
 
-> **Do not rename or move the repository afterwards.** Your key is bound to its exact
-> address, so renaming it silently breaks GPU runs. If you must, tell `@HABS Bot` and
-> we will issue a new key.
+| Arousal | AUC seule |
+|---|---|
+| foule du thème : conductance cutanée phasique (fin d'extrait) ↑ → activation forte | 0,685 |
+| foule du thème : EEG alpha temporal ↑ → calme | 0,669 |
+| foule de la vidéo : conductance cutanée phasique (fin d'extrait) ↑ → activation forte | 0,668 |
+| corps propre : EEG alpha postérieur ↑ → calme | 0,541 |
 
-## 2 · The data
+| Valence | AUC seule |
+|---|---|
+| foule du thème : EEG alpha relatif ↑ → agréable | 0,695 |
+| foule du thème : EEG delta frontal ↑ → désagréable | 0,671 |
+| foule du thème : EEG bêta frontal ↑ → désagréable | 0,666 |
+| corps propre : EEG delta frontal ↑ → désagréable | 0,535 |
 
-📖 **[DATASET.md](DATASET.md)** — 384 participants, three tasks, EEG with ECG, skin
-conductance, respiration, gaze and pupil size, plus trial labels.
-**Read it before you write anything.**
+83 règles d'arousal et 86 de valence passent le critère, dont 18 et 25 sur le corps propre : ces dernières sont
+fiables dans leur sens, mais faibles. Ce sont les mêmes règles que chez la foule, vues à l'échelle d'une seule personne.
 
-|   |   |
-| - | - |
-| [`sample/`](sample) | P001, day 1 — already here. Enough to write code against. |
-| [🤗 the full dataset](https://huggingface.co/datasets/HABSteam/multimodal-eeg-emotion) | Pull what you want onto your own machine: one file, one folder, or all 385 GB. |
-| `/data` | The whole dataset, mounted read-only on the GPU. Nothing to download. |
+### Exemple d'explication (une ligne de `explications_valence.jsonl`)
 
-Access is per person. Open the dataset page with a Hugging Face account, accept
-the terms, and HABS approves your request — so ask early, not the night before.
+> valence : agréable (marge +0,318, foule de 79 spectateurs). Pour « agréable » : foule du thème : EEG alpha temporal
+> (+0,044) ; foule du thème : EEG rapport thêta/bêta frontal (+0,038) ; foule du thème : respiration lente (fin
+> d'extrait) (+0,036). Pour « désagréable » : foule du thème : EEG gamma relatif (−0,048) ; …
 
-```bash
-pip install huggingface_hub && hf auth login
-
-hf download HABSteam/multimodal-eeg-emotion --repo-type dataset --local-dir ./data \
-    --include "CURATED/P001/*"                 # one participant
-#   --include "CURATED/*/*resting-state*"      # one task, everyone
-#   --include "*.csv"                          # the tables only
-#   (no --include)                             # everything, 385 GB
-```
-
-This download is for working on your own machine. A GPU run needs none of it —
-`/data` is already mounted there.
-
-## 3 · Your code
-
-[`process.py`](process.py) is the only file you have to change.
-
-```python
-def process(data_dir: Path, out_dir: Path) -> None:
-```
-
-We call it once. `data_dir` is the dataset root, read-only and identical for every
-team. Everything you write into `out_dir` is kept and is yours.
-
-`process.py` délègue au paquet [`habs/`](habs) ; les anciens protocoles restent
-dans [`experiments/legacy.py`](experiments/legacy.py), avec leurs anciens arguments.
-Tous ces fichiers doivent être commités pour être inclus dans la soumission.
-
-Put dependencies in [`requirements.txt`](requirements.txt) — CUDA and PyTorch are
-already in the image. For examples and setup instructions, see the
-[starting notebooks](starting_notebooks/README.md).
-
-## 4 · Run it on your machine
-
-This is the normal way to work, and for many projects it is the only way you need.
+## Reproduire
 
 ```bash
 pip install -r requirements.txt
-pip install "habs-hack[storage] @ git+https://github.com/HABS-BRAIN/habs-hack@main"
-
-habs run --data ./sample --out ./out
+python -m unittest discover -s tests            # anti-fuite, cohérence, chaîne complète (synthétique), ~10 s
+python process.py --data sample --out out/demo  # sample/ sans notes : lecture des BDF (DEMO_ONLY)
+python -m noesis_trace --table rated_features.tsv --out out/trace   # rejeu d'une table extraite (~3 min, CPU)
 ```
 
-Same contract, no queue. Worth doing before every submission.
+**GPU HABS** : un push sur `main` dont le message commence par `HABS RUN: ` lance `process.process` sur le jeu complet.
+On obtient l'extraction (`rated_features.tsv`), `metrics.json`, les tables de règles, les explications, les figures
+`fig_regles.png` et `fig_sources.png`, et `status.json`. Le job dure quelques minutes, sans GPU nécessaire.
+`job.json` `{"job": "gates"}` lance à la place le job du coéquipier (`gates/`, voir `docs/GATES_JOB.md`).
 
-## 5 · Run it on a GPU — optional
+## Structure
 
-Only if your work needs one: heavy training, or the whole 385 GB at once. Everything
-else belongs on your own machine, where the loop is faster anyway.
+```
+process.py                 entrée officielle HABS
+noesis_trace/extraction.py BDF → 47 mesures par essai
+noesis_trace/traces.py     141 traces nommées : corps propre, foule vidéo, foule thème (sans note)
+noesis_trace/protocole.py  plis de participants × groupes de thèmes, AUC par sujet, IC bootstrap
+noesis_trace/modele.py     pondération traçable et lecture NOESIS pour / contre
+noesis_trace/regles.py     fiabilité hors échantillon de chaque règle, explications par essai
+noesis_trace/pipeline.py   chaîne complète, figures, démonstration sur sample/
+tests/                     anti-fuite et chaîne complète (NOESIS-Trace), job gates
+gates/                     job du coéquipier (FC, conductance, clignements)
+```
 
-**Actions** → **HABS** → **Run workflow**. Une soumission peut aussi être demandée
-par le préfixe explicite `HABS RUN: ` du message d'un commit poussé sur `main`.
-Jobs share a pool of H100s with every
-other team.
+## Ce qui a été retiré, et pourquoi
 
-|   |   |   |
-| - | - | - |
-| **build your image** | red here means `requirements.txt` | seconds |
-| **run on a GPU** | red here means your code; the log is your own output | minutes to an hour |
+Tout ce qui n'apportait pas d'effet mesuré a été retiré de la version finale. L'historique complet reste dans git
+(étiquette `archive-avant-nettoyage`).
 
+| Retiré | Effet mesuré |
+|---|---|
+| Règles booléennes LPP, point fixe et certificats du solveur ICCMA | poids ≤ 0,03, scores inchangés ; les certificats ne signalaient que l'ambiguïté |
+| Synchronie inter-spectateurs | gain nul une fois la foule présente |
+| NOESIS-AI v2 (banques, vacuité / dissonance, isolation) | sous une ridge simple en valence ; isolation limitée à la GSR plate |
+| Réseaux neuronaux (ShallowConvNet, EEGNet) en témoins | +0,04 en valence au tirage 0 seulement, au prix de la traçabilité |
+| Empilement S2 + décalage | remplacé par une seule étape, sans perte en arousal |
+| Pipeline v3 et protocoles historiques | remplacés |
 
-## 6 · Your results
+## Limites
 
-Open them with your **results link**:
-
-- **[Azure Storage Explorer](https://azure.microsoft.com/products/storage/storage-explorer)**
-  → *Connect to a resource* → *Blob container* → *SAS URL* → paste.
-  `out/` holds a folder per job, `logs/` the full output.
-- or `export HABS_SAS='<your link>'`, then `habs status` · `habs watch` · `habs ls` ·
-  `habs logs` · `habs get`. 
-
----
-
-**Stuck?** Contact your mentor on
-[Slack](https://join.slack.com/t/habshackathon-pmd8697/shared_invite/zt-4ey1iblfn-pGBe0yROKQY0oAKBvCcn3w).
-
-Good luck!
+- Les 304 participants ont tous servi au développement. Le jeu de confirmation, mis de côté jusqu'au 9 novembre, a été
+  consommé à cette date (critères pré-enregistrés atteints). La forme finale est donc exploratoire.
+- La foule suppose que d'autres personnes ont vu la même vidéo : le modèle prédit comment une personne vit une vidéo
+  à partir de la façon dont les corps des autres y réagissent. Au-delà de la foule, la physiologie individuelle n'ajoute
+  presque rien.
+- Les règles sont corrélées entre elles (plusieurs mesures EEG ou cutanées portent le même signal) ; leur fiabilité est
+  individuelle, pas additive.
