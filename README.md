@@ -39,6 +39,9 @@ l'invariance aux notes des personnes testées et aux notes de tout le monde sur 
 
 ## Résultats (304 participants, 20 227 essais, 252 vidéos, 84 thèmes)
 
+Run GPU officiel `cce6f6` (commit 8fb338b, 221 s) : extraction identique à l'octet près à celle du job F2, chiffres
+identiques au rejeu local. Agrégats dans [`resultats/`](resultats/) (aucune donnée individuelle).
+
 AUC par sujet, tirages 0 / 1 / 2 :
 
 | Modèle | Valence | Arousal |
@@ -47,6 +50,8 @@ AUC par sujet, tirages 0 / 1 / 2 :
 | Corps propre seul (47 traces) | 0,558 / 0,540 / 0,554 | 0,567 / 0,562 / 0,564 |
 | Foule seule (94 traces) | 0,730 / 0,671 / 0,723 | 0,722 / 0,706 / 0,713 |
 | Référence boîte noire S2 + décalage (empilement de modèles, réseaux au tirage 0) | 0,762 / 0,670 / 0,731 | 0,702 / 0,695 / 0,694 |
+
+![Ce qui porte la prédiction](resultats/fig_sources.png)
 
 - La foule apporte +0,17 (valence) et +0,16 (arousal) d'AUC sur le corps propre seul (IC excluant 0).
 - La traçabilité totale ne coûte rien en arousal (meilleure que la référence boîte noire aux 3 tirages) et
@@ -58,7 +63,9 @@ AUC par sujet, tirages 0 / 1 / 2 :
 
 Une règle est « fiable » si son sens est le même dans au moins 90 % des 48 cellules et si, seule, elle classe les
 essais de test mieux que le hasard (borne basse de l'IC 95 % > 0,5) sur chacun des 3 tirages. Tables complètes :
-`regles_valence.tsv`, `regles_arousal.tsv`.
+[`resultats/regles_valence.tsv`](resultats/regles_valence.tsv), [`resultats/regles_arousal.tsv`](resultats/regles_arousal.tsv).
+
+![Règles physiologiques les plus fiables](resultats/fig_regles.png)
 
 | Arousal | AUC seule |
 |---|---|
@@ -77,7 +84,7 @@ essais de test mieux que le hasard (borne basse de l'IC 95 % > 0,5) sur chacun d
 83 règles d'arousal et 86 de valence passent le critère, dont 18 et 25 sur le corps propre : ces dernières sont
 fiables dans leur sens, mais faibles. Ce sont les mêmes règles que chez la foule, vues à l'échelle d'une seule personne.
 
-### Exemple d'explication (une ligne de `explications_valence.jsonl`)
+### Exemple d'explication (une ligne de `explications_valence.jsonl`, sortie du job)
 
 > valence : agréable (marge +0,318, foule de 79 spectateurs). Pour « agréable » : foule du thème : EEG alpha temporal
 > (+0,044) ; foule du thème : EEG rapport thêta/bêta frontal (+0,038) ; foule du thème : respiration lente (fin
@@ -94,7 +101,7 @@ python -m noesis_trace --table rated_features.tsv --out out/trace   # rejeu d'un
 
 **GPU HABS** : un push sur `main` dont le message commence par `HABS RUN: ` lance `process.process` sur le jeu complet.
 On obtient l'extraction (`rated_features.tsv`), `metrics.json`, les tables de règles, les explications, les figures
-`fig_regles.png` et `fig_sources.png`, et `status.json`. Le job dure quelques minutes, sans GPU nécessaire.
+`fig_regles.png` et `fig_sources.png`, et `status.json`. Le job dure moins de 4 minutes, sans calcul GPU.
 `job.json` `{"job": "gates"}` lance à la place le job du coéquipier (`gates/`, voir `docs/GATES_JOB.md`).
 
 ## Structure
@@ -108,6 +115,7 @@ noesis_trace/modele.py     pondération traçable et lecture NOESIS pour / contr
 noesis_trace/regles.py     fiabilité hors échantillon de chaque règle, explications par essai
 noesis_trace/pipeline.py   chaîne complète, figures, démonstration sur sample/
 tests/                     anti-fuite et chaîne complète (NOESIS-Trace), job gates
+resultats/                 agrégats du run officiel : métriques, tables de règles, figures
 gates/                     job du coéquipier (FC, conductance, clignements)
 ```
 
