@@ -4,7 +4,8 @@ GPU HABS : run(data_dir, out_dir) (appelé par process.py). Rejeu local d'une ta
     python -m noesis_trace --table rated_features.tsv --out out/trace
 Sorties : metrics.json, regles_<cible>.tsv, explications_<cible>.jsonl (tirage 0), predictions.tsv,
 fig_regles.png, fig_sources.png, status.json. Avec les signaux gates de Youssef El Otmani (gates/, gates_all.csv.gz),
-le modèle final lit 156 traces : nos 141 et ses 15 (fréquence cardiaque, réponse cutanée, clignements).
+le modèle lit 156 traces : nos 141 et ses 15 (fréquence cardiaque, réponse cutanée, clignements). Avec l'EMG du visage
+mesuré dans CURATED (noesis_trace/corps.py → corps_features.csv.gz, signaux_emg.py), il en lit 396 (+ 240).
 """
 from __future__ import annotations
 
@@ -20,15 +21,19 @@ from noesis_trace.modele import ALPHA, cross_fit, reading
 from noesis_trace.protocole import (TARGETS, THEME_SPLITS, load_table, participant_fold, subject_aucs, summary,
                                     theme_groups)
 from noesis_trace.regles import evaluate_rules, explain, reliability, rule_text
+from noesis_trace.signaux_emg import emg_traces, load_emg
 from noesis_trace.signaux_gates import gates_traces, load_gates
 from noesis_trace.traces import perceive, source
 
-# Ensembles de traces comparés : (sources, familles). Famille « mesures » = nos 47 mesures, « gates » = signaux de Youssef.
+# Ensembles de traces comparés : (sources, familles). Famille « mesures » = nos 47 mesures, « gates » = signaux de Youssef,
+# « emg » = EMG du visage (CURATED).
 SOURCE_SETS = {"corps": (("soi",), ("mesures",)), "foule_video": (("foule",), ("mesures",)),
                "foule_theme": (("theme",), ("mesures",)), "foule": (("foule", "theme"), ("mesures",)),
                "trace141": (("soi", "foule", "theme"), ("mesures",)), "gates": (("soi", "foule", "theme"), ("gates",)),
-               "tout": (("soi", "foule", "theme"), ("mesures", "gates"))}
-MODELE = "tout"                                   # modèle final : toutes les traces (141, + 15 gates si présents)
+               "trace156": (("soi", "foule", "theme"), ("mesures", "gates")),
+               "emg": (("soi", "foule", "theme"), ("emg",)), "corps_tout": (("soi",), ("mesures", "gates", "emg")),
+               "tout": (("soi", "foule", "theme"), ("mesures", "gates", "emg"))}
+MODELE = "tout"                                   # modèle final : toutes les traces (141, + 15 gates, + 240 EMG si présents)
 
 
 def _json(o):
@@ -41,7 +46,7 @@ def _json(o):
     return o
 
 
-def analyse(table: Path, out: Path, gates: Path | None = None, log=print) -> dict:
+def analyse(table: Path, out: Path, gates: Path | None = None, emg: Path | None = None, log=print) -> dict:
     t0 = time.monotonic()
     out.mkdir(parents=True, exist_ok=True)
     d = load_table(table)
@@ -52,6 +57,9 @@ def analyse(table: Path, out: Path, gates: Path | None = None, log=print) -> dic
     if gates is not None and Path(gates).is_file():
         xg, gnames = gates_traces(load_gates(Path(gates), table), people, d.video.to_numpy(), d.theme.to_numpy())
         x, names, family = np.column_stack([x, xg]), names + gnames, family + ["gates"] * len(gnames)
+    if emg is not None and Path(emg).is_file():
+        xe, enames = emg_traces(load_emg(Path(emg), table), people, d.video.to_numpy(), d.theme.to_numpy())
+        x, names, family = np.column_stack([x, xe]), names + enames, family + ["emg"] * len(enames)
     family = np.array(family)
     sets = {k: v for k, v in SOURCE_SETS.items() if np.isin(family, v[1]).any()}
     src = np.array([source(n) for n in names])
@@ -80,7 +88,10 @@ def analyse(table: Path, out: Path, gates: Path | None = None, log=print) -> dic
             res["modele"].setdefault(tg, {})[f"tirage{split}"] = summary(per_model[MODELE][-1], per_model["corps"][-1])
             if "gates" in sets:                      # apport des signaux de Youssef : tout (156) − nos 141
                 res.setdefault("apport_gates", {}).setdefault(tg, {})[f"tirage{split}"] = summary(
-                    per_model[MODELE][-1], per_model["trace141"][-1]).get("delta")
+                    per_model["trace156"][-1], per_model["trace141"][-1]).get("delta")
+            if "emg" in sets:                        # apport de l'EMG du visage : tout (396) − 156
+                res.setdefault("apport_emg", {}).setdefault(tg, {})[f"tirage{split}"] = summary(
+                    per_model[MODELE][-1], per_model["trace156"][-1]).get("delta")
             ab = {}
             for cov in (0.25, 0.5, 0.75, 1.0):        # abstention : on ne garde que les marges les plus nettes
                 keep_i = []
@@ -147,6 +158,7 @@ def figures(res: dict, out: Path) -> None:
     present = [s for s in SOURCE_SETS if s in res["sources"][TARGETS[0]]]
     labels = {"corps": "corps propre\n(47)", "foule_video": "foule vidéo\n(47)", "foule_theme": "foule thème\n(47)",
               "foule": "foule\n(94)", "trace141": "nos mesures\n(141)", "gates": "gates, Youssef\n(15)",
+              "trace156": "mesures + gates\n(156)", "emg": "EMG visage\n(240)", "corps_tout": "corps propre\ntout",
               "tout": f"tout\n({res['protocole']['traces']})"}
     for k, tg in enumerate(TARGETS):
         vals = [[res["sources"][tg][s][f"tirage{i}"]["auc"] for i in range(THEME_SPLITS)] for s in present]
@@ -215,7 +227,14 @@ def run(data_dir: Path, out_dir: Path) -> None:
         print(f"[TRACE] gates {time.monotonic() - t0:.0f} s", flush=True)
     except Exception as exc:                      # le modèle reste valable sur les 141 traces
         print(f"[TRACE] gates indisponibles : {exc!r}", flush=True)
-    res = analyse(table, out_dir, gates if gates.is_file() else None)
+    emg = out_dir / "corps_features.csv.gz"
+    try:                                          # EMG du visage, CURATED (noesis_trace/corps.py, ~5 min sur le GPU)
+        from noesis_trace.corps import extract as extract_corps
+        extract_corps(data_dir, out_dir, workers=32, budget_min=15)
+        print(f"[TRACE] EMG du visage {time.monotonic() - t0:.0f} s", flush=True)
+    except Exception as exc:                      # le modèle reste valable sur les 156 traces
+        print(f"[TRACE] EMG du visage indisponible : {exc!r}", flush=True)
+    res = analyse(table, out_dir, gates if gates.is_file() else None, emg if emg.is_file() else None)
     (out_dir / "status.json").write_text(json.dumps(
         {"status": "COMPLETE", "secondes": round(time.monotonic() - t0, 1),
          "traces": res["protocole"]["traces"],

@@ -12,6 +12,7 @@ from noesis_trace.modele import cross_fit, reading
 from noesis_trace.pipeline import analyse
 from noesis_trace.protocole import THEME_GROUPS, load_table, participant_fold, theme_groups
 from noesis_trace.regles import rule_scores
+from noesis_trace.signaux_emg import EMG, emg_traces, load_emg
 from noesis_trace.signaux_gates import GATES, gates_traces, load_gates
 from noesis_trace.traces import perceive
 
@@ -136,6 +137,40 @@ class TraceTests(unittest.TestCase):
         blink = rules[rules.trace == "theme__gates_blink_count"].iloc[0]
         self.assertEqual(blink.sens, "bas")
         self.assertGreater(blink.auc_moyenne, .6)
+
+    def test_facial_emg_is_merged_label_free_and_named(self):
+        """EMG du visage (corps.py, CURATED) : aligné sur la table, sans note, foule laisse-soi-dehors, règles lisibles."""
+        rng = np.random.default_rng(4)
+        tab = pd.read_csv(self.table, sep="\t")
+        effect = self.d.rating_valence.to_numpy(float) - 5
+        c = pd.DataFrame({"participant": tab.participant, "day": 1, "marker": tab.marker, "video": tab.video,
+                          **{k: rng.normal(size=len(tab)) for k in EMG}})
+        c["emg_Fp1_d1"] = -effect + rng.normal(size=len(tab))                 # froncement quand c'est désagréable
+        c.loc[3, list(EMG)] = np.nan                                           # essai non couvert par CURATED
+        cfile = Path(self.tmp.name) / "corps_features.csv.gz"
+        c.iloc[::-1].to_csv(cfile, index=False, compression="gzip")
+        m = load_emg(cfile, self.table)
+        np.testing.assert_array_equal(m.marker.to_numpy(), tab.drop_duplicates(["participant", "recording", "video"]).marker)
+        xe, names = emg_traces(m, self.people, self.d.video.to_numpy(), self.d.theme.to_numpy())
+        self.assertEqual(xe.shape, (len(self.d), 3 * len(EMG)))
+        self.assertTrue(np.isfinite(xe).all())
+        who = self.people == "P000"
+        half = who & (np.arange(len(m)) % 2 == 0)                              # change son z robuste
+        m2 = m.copy()
+        m2.loc[half, "emg_Fp1_d1"] += 50.0
+        xe2, _ = emg_traces(m2, self.people, self.d.video.to_numpy(), self.d.theme.to_numpy())
+        crowd = [k for k, n in enumerate(names) if not n.startswith("soi__")]
+        np.testing.assert_allclose(xe2[who][:, crowd], xe[who][:, crowd])     # sa propre foule ne le voit pas
+        self.assertFalse(np.allclose(xe2[~who][:, names.index("foule__emg_Fp1_d1")],
+                                     xe[~who][:, names.index("foule__emg_Fp1_d1")]))
+        out = Path(self.tmp.name) / "out_emg"
+        res = analyse(self.table, out, emg=cfile, log=lambda *a, **k: None)
+        self.assertEqual(res["protocole"]["traces"], 141 + 3 * len(EMG))
+        self.assertIn("apport_emg", res)
+        rules = pd.read_csv(out / "regles_valence.tsv", sep="\t")
+        fp1 = rules[rules.trace == "foule__emg_Fp1_d1"].iloc[0]
+        self.assertEqual(fp1.sens, "bas")
+        self.assertEqual(fp1.description, "foule de la vidéo : EMG du visage Fp1 (front), 0,5–3,5 s")
 
 
 if __name__ == "__main__":

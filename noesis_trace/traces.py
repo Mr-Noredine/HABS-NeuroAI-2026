@@ -76,9 +76,24 @@ def source(name: str) -> str:
     return name.split("__", 1)[0]
 
 
+_EMG_SITE = {"Fp": "front", "AF": "front", "F7": "front latéral", "F8": "front latéral", "FT": "tempe", "T7": "tempe",
+             "T8": "tempe", "F9": "joue", "F10": "joue", "T9": "joue", "T10": "joue", "TP": "derrière l'oreille",
+             "P9": "nuque", "P10": "nuque"}
+_EMG_WIN = {"d1": "0,5–3,5 s", "d2": "3,5–6,5 s", "d3": "6,5–9,5 s", "lvl": "niveau"}
+
+
+def _emg_label(feat: str) -> str:
+    """emg_Fp1_d1 → « EMG du visage Fp1 (front), 0,5–3,5 s » (noesis_trace/signaux_emg.py)."""
+    _, ch, w = feat.split("_")
+    site = _EMG_SITE.get(ch, _EMG_SITE.get(ch[:2], ""))
+    return f"EMG du visage {ch}{f' ({site})' if site else ''}, {_EMG_WIN.get(w, w)}"
+
+
 def describe(name: str) -> str:
     """Nom lisible d'une trace : « foule de la vidéo : conductance cutanée phasique (fin d'extrait) »."""
     src, feat = name.split("__", 1)
+    if feat.startswith("emg_") and feat.count("_") == 2:
+        return f"{SOURCES.get(src, src)} : {_emg_label(feat)}"
     late = feat.endswith("_late")
     base = feat[:-5] if late else feat
     if base in _PHYSIO:
