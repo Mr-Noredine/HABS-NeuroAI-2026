@@ -19,12 +19,8 @@ for _variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", 
 
 
 def process(data_dir: Path, out_dir: Path) -> None:
-    from noesis_trace.pipeline import full_dataset, run
-    data_dir, out_dir = Path(data_dir), Path(out_dir)
-    run(data_dir, out_dir)
-    if full_dataset(data_dir):                    # étape exploratoire corps seul, après les sorties officielles
-        from noesis_trace.corps import run as corps
-        corps(data_dir, out_dir / "corps", out_dir / "rated_features.tsv", out_dir / "gates_all.csv.gz")
+    from noesis_trace.pipeline import run
+    run(Path(data_dir), Path(out_dir))
 
 
 def main() -> None:
