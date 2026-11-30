@@ -154,7 +154,7 @@ def figures(res: dict, out: Path) -> None:
     fig.tight_layout(rect=(0, .04, 1, 1))
     fig.savefig(out / "fig_regles.png", dpi=180)
     plt.close(fig)
-    fig, ax = plt.subplots(figsize=(9.5, 4.5))
+    fig, ax = plt.subplots(figsize=(12.5, 4.8))
     present = [s for s in SOURCE_SETS if s in res["sources"][TARGETS[0]]]
     labels = {"corps": "corps propre\n(47)", "foule_video": "foule vidéo\n(47)", "foule_theme": "foule thème\n(47)",
               "foule": "foule\n(94)", "trace141": "nos mesures\n(141)", "gates": "gates, Youssef\n(15)",
