@@ -1,6 +1,6 @@
 # NOESIS-Trace — une IA multimodale traçable de l'émotion (HABS Neuro-AI 2026)
 
-Université Paris-Saclay · 2–30 novembre 2026 · [hackathon.habs.ai](https://hackathon.habs.ai/)
+Université Paris-Saclay · 2 novembre – 6 décembre 2026 · [hackathon.habs.ai](https://hackathon.habs.ai/)
 
 **Équipe** : Noureddine Mohammedi, Youssef El Otmani, Sukhjot Kaur, Bilal Mokeddem
 
