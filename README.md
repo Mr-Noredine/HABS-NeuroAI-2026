@@ -228,5 +228,5 @@ Tout ce qui n'apportait pas d'effet mesuré a été retiré de la version finale
 - La foule suppose que d'autres personnes ont vu la même vidéo : le modèle prédit comment une personne vit une vidéo
   à partir de la façon dont les corps des autres y réagissent. Au-delà de la foule, la physiologie individuelle n'ajoute
   presque rien.
-- Les règles sont corrélées entre elles (plusieurs mesures EEG ou cutanées portent le même signal) ; leur fiabilité est
+- Les règles sont corrélées entre elles (plusieurs mesures EEG ou cutanées portent le même signal ) ; leur fiabilité est
   individuelle, pas additive.
