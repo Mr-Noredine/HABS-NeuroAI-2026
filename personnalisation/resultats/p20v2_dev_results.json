@@ -1,0 +1,93 @@
+{
+ "mode": "DEV",
+ "trials": 10517,
+ "people": 165,
+ "KL": {
+  "video prior only": 1.0388707290344772,
+  "base agent": 0.9548633517803895,
+  "+ gated signals (all 3)": 0.9546422624831876,
+  "+ same signals ungated": 0.9547976004410839,
+  "+ gate alone: hr": 0.9547897624963215,
+  "+ gate alone: blink": 0.954671788677766,
+  "+ gate alone: sweat": 0.9548401972614939,
+  "global prior": 1.976453984324767
+ },
+ "paired_vs_base": {
+  "video prior only": {
+   "delta": 0.08791457462227173,
+   "ci": [
+    0.0712397141815716,
+    0.10904501751643107
+   ],
+   "helps": false,
+   "people_improved": 17,
+   "n_people": 165
+  },
+  "+ gated signals (all 3)": {
+   "delta": -0.0005088579786489314,
+   "ci": [
+    -0.0013662929881383251,
+    0.0001463561658864383
+   ],
+   "helps": false,
+   "people_improved": 95,
+   "n_people": 165
+  },
+  "+ same signals ungated": {
+   "delta": -0.000988771331995442,
+   "ci": [
+    -0.0025712887920251743,
+    0.0003636493681077706
+   ],
+   "helps": false,
+   "people_improved": 90,
+   "n_people": 165
+  },
+  "+ gate alone: hr": {
+   "delta": -0.00030995751218421147,
+   "ci": [
+    -0.0006355004018905258,
+    8.404891704334621e-06
+   ],
+   "helps": false,
+   "people_improved": 86,
+   "n_people": 165
+  },
+  "+ gate alone: blink": {
+   "delta": -0.0005085896297178503,
+   "ci": [
+    -0.0012289743991998965,
+    5.770737197793533e-05
+   ],
+   "helps": false,
+   "people_improved": 89,
+   "n_people": 165
+  },
+  "+ gate alone: sweat": {
+   "delta": 8.548110814038337e-06,
+   "ci": [
+    -0.0003328875980286974,
+    0.0003746464291103727
+   ],
+   "helps": false,
+   "people_improved": 80,
+   "n_people": 165
+  },
+  "global prior": {
+   "delta": 0.9969254267687933,
+   "ci": [
+    0.9532280851510745,
+    1.0428926821624944
+   ],
+   "helps": false,
+   "people_improved": 1,
+   "n_people": 165
+  }
+ },
+ "firing_rates": {
+  "g_hr": 0.1460036832412523,
+  "g_blink": 0.24478821362799263,
+  "g_sweat": 0.06622467771639043
+ },
+ "eeg_ridge_used": null
+}
