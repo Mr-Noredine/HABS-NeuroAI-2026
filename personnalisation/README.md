@@ -42,6 +42,10 @@ KL moyen par essai (nats, plus bas = mieux) :
 
 **Lecture avec NOESIS-Trace.** Deux analyses indépendantes disent la même chose : le corps d'une personne seul reste faible (≈ 0,59 d'AUC pour NOESIS), et ses écarts à sa propre normale n'améliorent pas la prévision. Les signaux physiologiques renseignent sur **la vidéo** (la foule), pas sur **l'écart de la personne**. Les deux approches se complètent : NOESIS-Trace donne un prior de départ pour une vidéo sans notes, l'agent personnel adapte ce prior à la personne. Nous n'avons **pas** testé cette combinaison.
 
+## Démonstration
+
+[`demo.html`](demo.html) est une page autonome (en anglais, à ouvrir dans un navigateur). Elle montre le mélange d'émotions par thème de clip, une simulation du piège du démarrage à froid (la personne y est simulée, et la page le dit), l'échelle des composants, la courbe selon la longueur de l'historique, le test verrouillé et la comparaison personne / foule. Tous ses chiffres viennent des fichiers de `resultats/` ; elle ne contient aucune donnée individuelle (les mélanges par thème sont des moyennes sur au moins 170 essais).
+
 ## Limites
 
 - **40 personnes en test** : 23 des 63 ont 20 essais utilisables ou moins et ne peuvent pas être notées après le 20ᵉ.

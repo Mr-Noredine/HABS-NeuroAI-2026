@@ -189,6 +189,7 @@ noesis_trace/modele.py          pondération traçable et lecture NOESIS pour / 
 noesis_trace/regles.py          fiabilité hors échantillon de chaque règle, explications par essai
 noesis_trace/pipeline.py        chaîne complète, figures, démonstration sur sample/
 gates/                          job gates de Youssef El Otmani (FC, conductance, clignements, contrôle qualité)
+personnalisation/               agent personnel (mélange d'émotions d'une personne), test verrouillé, page de démonstration (README dedans)
 tests/                          anti-fuite et chaîne complète (NOESIS-Trace), signaux gates, fonctions gates
 resultats/                      agrégats du run officiel : métriques, tables de règles, figures
 scripts/verify_submission.py    vérification de l'archive du commit sur sample/ (CI)
@@ -202,6 +203,12 @@ sample/                         un participant d'exemple fourni par les organisa
 - **Youssef El Otmani** : job gates (`gates/`) — variation de fréquence cardiaque, conductance et
   réponse cutanée avec contrôle qualité du capteur, détection des clignements sur Fp1/Fp2 bruts. Ses signaux sont intégrés
   au modèle final et portent la règle la plus fiable de l'arousal.
+- **Youssef El Otmani** : personnalisation ([`personnalisation/`](personnalisation/README.md)) — prévision du *mélange*
+  d'émotions d'une personne (pourcentages, KL), agent qui apprend de ses clips précédents, protocole prequentiel,
+  découpage figé par hachage, pré-enregistrement et test verrouillé ouvert une seule fois : KL 0,892 contre 0,977 pour le
+  prior vidéo seul (40 personnes jamais vues, meilleur pour 38 sur 40). Les signaux du corps (FC, clignements, sueur) n'y
+  ajoutent rien (−0,0005 nat), ce qui rejoint le constat de NOESIS-Trace : le corps d'une personne seul reste faible, la
+  foule porte l'information sur la vidéo. [Page de démonstration](personnalisation/demo.html).
 
 ## Ce qui a été retiré, et pourquoi
 
