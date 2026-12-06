@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emotion Mixture Forecast</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Serif:wght@500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one long scroll story, 3 big claims on top, each section = one figure with its source line. Cool paper, ink blue as the only accent, red only for the pre-registered threshold. */
+:root{
+  --bg:#f3f5f8; --surface:#ffffff; --ink:#15202b; --muted:#566373; --line:#d8dee6; --accent:#1c5cab; --accent-soft:#d9e6f7; --mark:#9aa5b1; --warn:#b3342b;
+  --display:"IBM Plex Serif",Georgia,"Times New Roman",serif; --body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif; --mono:"IBM Plex Mono",ui-monospace,Consolas,monospace;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0e141b; --surface:#16202a; --ink:#e7ecf1; --muted:#9aa8b6; --line:#2a3643; --accent:#6ea8f2; --accent-soft:#1c3453; --mark:#5f6c79; --warn:#f0877d; color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0e141b; --surface:#16202a; --ink:#e7ecf1; --muted:#9aa8b6; --line:#2a3643; --accent:#6ea8f2; --accent-soft:#1c3453; --mark:#5f6c79; --warn:#f0877d; color-scheme:dark}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.55 var(--body);-webkit-font-smoothing:antialiased}
+.wrap{max-width:980px;margin:0 auto;padding:0 16px}
+header.top{padding:40px 0 8px}
+.kicker{font:500 12px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+h1{font:600 clamp(28px,5vw,44px)/1.12 var(--display);margin:14px 0 14px;max-width:20ch;text-wrap:balance}
+.lede{font-size:18px;max-width:62ch;color:var(--ink);margin:0 0 24px}
+h2{font:600 24px/1.25 var(--display);margin:0 0 6px;text-wrap:balance}
+h3{font:600 15px/1.3 var(--body);margin:0 0 6px}
+p{margin:0 0 12px;max-width:68ch}
+.muted{color:var(--muted)}
+nav.jump{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(6px);border-bottom:1px solid var(--line)}
+nav.jump .wrap{display:flex;gap:4px 18px;overflow-x:auto;padding-top:9px;padding-bottom:9px;white-space:nowrap}
+nav.jump a{color:var(--muted);text-decoration:none;font-size:13px;font-weight:500}
+nav.jump a:hover,nav.jump a:focus-visible{color:var(--accent);outline:none;text-decoration:underline}
+section{padding:36px 0 8px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:0 0 14px}
+.tile{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.tile .n{font:500 30px/1.1 var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.tile .t{font-size:13px;color:var(--muted);margin-top:6px}
+.tile.hero{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.tile.hero .n{color:var(--accent)}
+.src{font:400 12px/1.5 var(--mono);color:var(--muted);margin:10px 0 0;max-width:none}
+.claims{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:22px}
+.claim{background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:8px;padding:14px 16px}
+.claim.null{border-left-color:var(--mark)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:18px 18px 14px;margin-top:14px}
+.controls{display:flex;flex-wrap:wrap;gap:14px 20px;align-items:end;margin-bottom:14px}
+.controls label{display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+select,input[type=range]{font:inherit;color:var(--ink)}
+select{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px 10px;min-width:170px;font-size:15px;text-transform:none;letter-spacing:0;font-weight:500}
+select:focus-visible,input:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input[type=range]{width:min(260px,70vw);accent-color:var(--accent)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+.chip{font:500 12px/1 var(--mono);padding:6px 9px;border-radius:99px;background:var(--accent-soft);color:var(--ink)}
+.mix{display:grid;grid-template-columns:96px 1fr 46px;gap:5px 10px;align-items:center;font-size:14px}
+.mix .lab{text-align:right;color:var(--ink)}
+.mix .trk{position:relative;height:16px;background:color-mix(in srgb,var(--line) 55%,transparent);border-radius:3px}
+.mix .ghost{position:absolute;left:0;top:0;bottom:0;border:1.5px solid var(--mark);border-radius:3px;background:transparent}
+.mix .val{position:absolute;left:0;top:3px;bottom:3px;background:var(--accent);border-radius:2px}
+.mix .tick{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--ink);border-radius:1px}
+.mix .pc{font:500 13px/1 var(--mono);font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:no-preference){.mix .val,.mix .ghost,.mix .tick{transition:width .25s,left .25s}}
+.duo{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:20px}
+.duo h3 small{display:block;font-weight:400;color:var(--muted);font-size:13px;margin-top:2px}
+.shift{margin-top:10px;font-size:14px}
+.shift b{font:500 15px var(--mono)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:var(--muted);margin:2px 0 10px}
+.legend i{display:inline-block;vertical-align:-3px;margin-right:6px}
+.sw-fill{width:14px;height:10px;background:var(--accent);border-radius:2px}
+.sw-ghost{width:14px;height:10px;border:1.5px solid var(--mark);border-radius:2px}
+.sw-tick{width:2px;height:14px;background:var(--ink)}
+.sw-dot{width:10px;height:10px;border-radius:50%;background:var(--accent)}
+.sw-hollow{width:10px;height:10px;border-radius:50%;border:2px solid var(--accent)}
+.sw-gray{width:10px;height:10px;border-radius:50%;background:var(--mark)}
+.sw-dash{width:18px;height:0;border-top:2px dashed var(--mark)}
+.sw-line{width:18px;height:0;border-top:3px solid var(--accent)}
+.flag{display:inline-block;font:600 11px/1 var(--mono);letter-spacing:.04em;text-transform:uppercase;padding:5px 8px;border-radius:4px;background:var(--accent-soft);color:var(--ink);margin-bottom:10px}
+.rc-grid{display:grid;grid-template-columns:minmax(104px,30%) 1fr auto;column-gap:12px;align-items:center}
+.rc-label{font-size:14px;line-height:1.3;padding:5px 0}
+.rc-label small{display:block;color:var(--muted);font-size:12px}
+.rc-track{min-width:0}
+.rc-val{font:500 13px/1.3 var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right;min-width:62px}
+.rc-val small{display:block;color:var(--muted);font-weight:400}
+svg text{font-family:var(--body);fill:var(--muted);font-size:12px}
+svg .grid{stroke:var(--line);stroke-width:1}
+svg .zero{stroke:var(--muted);stroke-width:1.2}
+svg .thr{stroke:var(--warn);stroke-width:1.4;stroke-dasharray:5 4}
+svg text.thr-t{fill:var(--warn);font-size:12px}
+svg .fillA{fill:var(--accent)} svg .fillG{fill:var(--mark)} svg .fillS{fill:var(--accent-soft)}
+svg .strokeA{stroke:var(--accent)} svg .strokeG{stroke:var(--mark)}
+svg .hollow{fill:var(--surface);stroke:var(--accent);stroke-width:2}
+svg .chart-ink{fill:var(--ink)}
+svg .mark{cursor:default}
+#tip{position:fixed;z-index:20;pointer-events:none;background:var(--ink);color:var(--bg);padding:7px 10px;border-radius:6px;font-size:12.5px;line-height:1.4;max-width:260px;opacity:0;transition:opacity .08s}
+details{margin-top:10px;font-size:13px}
+summary{cursor:pointer;color:var(--muted);font-weight:500}
+.tbl{overflow-x:auto;margin-top:8px}
+table{border-collapse:collapse;font:400 12.5px/1.4 var(--mono);font-variant-numeric:tabular-nums;min-width:100%}
+th,td{padding:5px 12px 5px 0;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--muted);font-weight:500}
+.tl{list-style:none;margin:14px 0 0;padding:0;border-left:2px solid var(--line)}
+.tl li{position:relative;padding:0 0 18px 20px}
+.tl li::before{content:"";position:absolute;left:-7px;top:6px;width:12px;height:12px;border-radius:50%;background:var(--surface);border:2px solid var(--mark)}
+.tl li.us::before{border-color:var(--accent);background:var(--accent)}
+.tl .d{font:500 12px/1.4 var(--mono);color:var(--muted)}
+.tl .w{display:inline-block;font:600 11px/1 var(--mono);padding:3px 6px;border-radius:4px;background:var(--accent-soft);margin-left:8px;color:var(--ink)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:20px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:20px}
+ul.plain{margin:0;padding-left:20px;max-width:70ch}
+ul.plain li{margin-bottom:8px}
+code{font:400 13px var(--mono);background:var(--accent-soft);padding:1px 5px;border-radius:4px}
+footer{padding:30px 0 60px;color:var(--muted);font-size:13px}
+</style>
+</head>
+<body>
+<nav class="jump" aria-label="Sections"><div class="wrap">
+  <a href="#target">The target</a><a href="#mechanism">The mechanism</a><a href="#ladder">What each piece adds</a><a href="#coldstart">Cold start</a><a href="#test">Locked test</a><a href="#crowd">Person vs crowd</a><a href="#team">The team</a><a href="#limits">Limits and checks</a>
+</div></nav>
+
+<div class="wrap">
+<header class="top">
+  <div class="kicker">HABS Neuro-AI Hackathon 2026 · personalisation arm</div>
+  <h1>Knowing the person helps. Their body alone does not.</h1>
+  <p class="lede">A clip rarely triggers a single emotion, so we forecast a mixture of emotions for each person and clip. We scored it on people the model had never seen, in a test opened once.</p>
+  <div class="tiles" id="tiles"></div>
+  <p class="src" id="tilesrc"></p>
+  <div class="claims">
+    <div class="claim"><h3>History beats the crowd average</h3><p id="c1" class="muted"></p></div>
+    <div class="claim null"><h3>Their own body adds nothing</h3><p id="c2" class="muted"></p></div>
+    <div class="claim"><h3>The crowd's body describes the video</h3><p id="c3" class="muted"></p></div>
+  </div>
+</header>
+
+<section id="target">
+  <h2>What we forecast is a mixture</h2>
+  <p>After each 10-second clip, people named up to three emotions. We turn that into percentages: the first emotion weighs 1, the second ½, the third ¼, then everything is normalised. The chart shows the average mixture of one clip theme across the people who watched it. The grey outline is the same bar for all clips combined.</p>
+  <div class="card">
+    <div class="controls"><label for="theme1">Clip theme<select id="theme1"></select></label></div>
+    <div class="chips" id="themechips"></div>
+    <div class="mix" id="mix1"></div>
+    <div class="legend" style="margin-top:12px"><span><i class="sw-fill"></i>this theme</span><span><i class="sw-ghost"></i>all clips combined</span></div>
+    <p class="src" id="src1"></p>
+  </div>
+</section>
+
+<section id="mechanism">
+  <h2>How a person's history moves the forecast</h2>
+  <p>The video prior is the average mixture other viewers reported for the same clip. A person's earlier clips tell us how they tend to deviate from it. The risk is trusting that history too early.</p>
+  <div class="card">
+    <span class="flag">Illustration · simulated person</span>
+    <div class="controls">
+      <label for="theme2">Clip theme<select id="theme2"></select></label>
+      <label for="persona">Simulated habit<select id="persona"></select></label>
+      <label for="nhist">Earlier clips seen: <span id="nout" style="font:500 14px var(--mono);color:var(--ink);text-transform:none;letter-spacing:0">3</span><input id="nhist" type="range" min="0" max="60" value="3"></label>
+    </div>
+    <div class="legend"><span><i class="sw-ghost"></i>video prior</span><span><i class="sw-fill"></i>forecast</span><span><i class="sw-tick"></i>where this simulated person's habit would put it, known only in the simulation</span></div>
+    <div class="duo">
+      <div><h3>Always trust history<small>the person's average so far replaces the prior's tilt</small></h3><div class="mix" id="mixN"></div><p class="shift" id="shN"></p></div>
+      <div><h3>Agent: trust grows with history<small>shrunk toward the average, weight n/20 up to 20 clips</small></h3><div class="mix" id="mixA"></div><p class="shift" id="shA"></p></div>
+    </div>
+    <p class="src">Simplified from the real calibration expert (the person's mixture shrunk toward the global one with 3 pseudo-counts). The real model has five more terms. The habit and its noise are simulated, so only the real-data curve below counts as evidence.</p>
+  </div>
+</section>
+
+<section id="ladder">
+  <h2>What each piece adds</h2>
+  <p>Each row adds one component to the row above and shows the change in forecast error. The global prior, which ignores the clip, scores <b id="gl"></b> nats and is off this scale. Knowing the clip removes about half of that error. Everything on this chart happens inside the remaining gap.</p>
+  <div class="card">
+    <div class="legend"><span><i class="sw-dot"></i>helps (CI excludes 0, gain ≥ 0.01 nats)</span><span><i class="sw-hollow"></i>real but under 0.01</span><span><i class="sw-gray"></i>no gain</span></div>
+    <div id="ladderChart"></div>
+    <p class="src" id="srcL"></p>
+    <details><summary>Show the numbers</summary><div class="tbl" id="tblL"></div></details>
+  </div>
+</section>
+
+<section id="coldstart">
+  <h2>The cold-start trap</h2>
+  <p>With one or two earlier clips, a model that fully trusts the person's history does worse than the video prior alone. The agent weighs history by how much of it exists, so it never falls behind the prior.</p>
+  <div class="card">
+    <div class="legend"><span><i class="sw-dash"></i>always trust history</span><span><i class="sw-line"></i>agent (trust grows with history)</span></div>
+    <div id="curveChart"></div>
+    <p class="src" id="srcC"></p>
+    <details><summary>Show the numbers</summary><div class="tbl" id="tblC"></div></details>
+  </div>
+</section>
+
+<section id="test">
+  <h2>The locked test</h2>
+  <p>63 people were set aside by a salted hash before any modelling and stayed unopened until the specification was frozen. The test ran once, on 2026-12-06. Forty of them had more than 20 usable clips and can be scored.</p>
+  <div class="two">
+    <div class="card"><h3>Forecast error on the test people</h3><div id="testBars"></div><p class="src" id="srcT"></p></div>
+    <div class="card"><h3>Adding body signals to the agent</h3><div class="legend"><span><i class="sw-hollow"></i>development</span><span><i class="sw-dot"></i>test</span><span style="color:var(--warn)"><i style="border-top:2px dashed var(--warn);width:16px;height:0"></i>pre-registered bar</span></div><div id="gatesChart"></div><p class="src" id="srcG"></p></div>
+  </div>
+  <details style="margin-top:12px"><summary>Show the numbers</summary><div class="tbl" id="tblT"></div></details>
+</section>
+
+<section id="crowd">
+  <h2>Person versus crowd</h2>
+  <p>The team's NOESIS-Trace reads the bodies of other viewers of the same video. Its metric differs from ours: AUC across one person's own clips, where 0.5 is chance. The first three bars show where the physiological signal lives. The last bar is a benchmark that needs other viewers' ratings, which a brand-new video would not have.</p>
+  <div class="card">
+    <div class="two"><div><h3>Valence · pleasant or not</h3><div id="crV"></div></div><div><h3>Arousal · calm or activated</h3><div id="crA"></div></div></div>
+    <p class="src">NOESIS-Trace figures: README of the team repo, run 0011d5 (304 people, unseen people and unseen themes, mean of 3 theme draws). "Ratings of the crowd" is our own computation on all rows with the same AUC definition: other viewers' mean z-scored rating of the same clip, the person left out. It is indicative only, since it does not use the team's 16-cell protocol.</p>
+  </div>
+</section>
+
+<section id="team">
+  <h2>What the team did, in order</h2>
+  <ul class="tl" id="timeline"></ul>
+  <p class="src">Dates from the commit history of the team repository and the README result tables. Sukhjot Kaur is listed in the README as a team member; no commits under that name were found.</p>
+</section>
+
+<section id="limits">
+  <h2>What we cannot claim</h2>
+  <ul class="plain">
+    <li><b>Forty people.</b> 23 of the 63 test people have 20 or fewer usable clips, so they cannot be scored after their 20th.</li>
+    <li><b>Reporting style versus feeling.</b> The whole personal gain comes from past ratings. We cannot tell whether someone feels differently or reports differently.</li>
+    <li><b>It needs history.</b> The agent uses a person's earlier ratings and other viewers' ratings of the clip. NOESIS-Trace works from a cold start. We did not test the two together.</li>
+    <li><b>Body signals are standardised per person over the whole session.</b> No labels are used, but the step is not causal. A deployed system would need a running version.</li>
+    <li><b>No eye data.</b> The organisers reported that the eye-tracker channels are misaligned with the other modalities, so every eye-based result was withdrawn.</li>
+    <li><b>Team sign-off.</b> The pre-registration asks for it before opening the test. It was not obtained on deadline day, and the amendment that records this cites the wrong version number (v1.1 instead of v1.5, item 6).</li>
+  </ul>
+  <div class="card">
+    <h3>Check it yourself</h3>
+    <p class="muted">Branch <code>personnalisation</code> of the team repository. The test opened at <span id="opened"></span> and wrote the SHA-256 of the files below. The copies in the repository match these hashes byte for byte.</p>
+    <div class="tbl" id="tblH"></div>
+  </div>
+</section>
+<footer>Numbers on this page are read from <code>p20v2_dev_results.json</code>, <code>p20v2_test_results.json</code>, <code>p12_results_lam0.9_ncal20.json</code>, <code>p12c_results.json</code> and <code>p16_results.json</code>. Theme mixtures are averages over raters of each theme; no individual participant appears.</footer>
+</div>
+<div id="tip" role="tooltip"></div>
+
+<script>
+const D = {"emos": ["joy", "excitement", "surprise", "curiosity", "sensuality", "relaxation", "neutral", "guilt", "sadness", "fear", "anger", "disgust"], "g": [0.1089, 0.0597, 0.0745, 0.1103, 0.0482, 0.0932, 0.1358, 0.0149, 0.085, 0.0831, 0.0799, 0.1063], "themes": [{"id": "victory", "name": "victory", "trials": 300, "people": 116, "mix": [0.5619, 0.2644, 0.0605, 0.0306, 0.0037, 0.0051, 0.0695, 0.0005, 0.0, 0.0, 0.0, 0.0038], "valence": 7.92, "arousal": 6.72}, {"id": "extreme_sports", "name": "extreme sports", "trials": 310, "people": 117, "mix": [0.1513, 0.4232, 0.0708, 0.1134, 0.0005, 0.0078, 0.0387, 0.0035, 0.0, 0.1877, 0.0026, 0.0005], "valence": 6.83, "arousal": 7.02}, {"id": "broken_objects", "name": "broken objects", "trials": 293, "people": 119, "mix": [0.1308, 0.0236, 0.2771, 0.0796, 0.0, 0.0023, 0.1533, 0.0252, 0.0821, 0.092, 0.1209, 0.0132], "valence": 4.99, "arousal": 5.62}, {"id": "art", "name": "art", "trials": 179, "people": 71, "mix": [0.0575, 0.0128, 0.0843, 0.5294, 0.0096, 0.0226, 0.2676, 0.0008, 0.0, 0.0, 0.0, 0.0154], "valence": 6.18, "arousal": 4.15}, {"id": "couples", "name": "couples", "trials": 258, "people": 99, "mix": [0.2942, 0.1096, 0.0192, 0.0212, 0.3765, 0.0585, 0.1008, 0.0, 0.0026, 0.0, 0.0013, 0.0161], "valence": 7.16, "arousal": 5.17}, {"id": "spa", "name": "spa", "trials": 254, "people": 100, "mix": [0.101, 0.0206, 0.0013, 0.0062, 0.1845, 0.6385, 0.0386, 0.0013, 0.0, 0.0039, 0.0, 0.0039], "valence": 7.74, "arousal": 3.28}, {"id": "chair", "name": "chair", "trials": 443, "people": 165, "mix": [0.0354, 0.0115, 0.0442, 0.148, 0.0113, 0.1159, 0.6279, 0.0, 0.0, 0.0003, 0.003, 0.0026], "valence": 5.96, "arousal": 3.37}, {"id": "homelessness", "name": "homelessness", "trials": 310, "people": 116, "mix": [0.0009, 0.0005, 0.0088, 0.0555, 0.0, 0.0, 0.0929, 0.073, 0.49, 0.0237, 0.2252, 0.0296], "valence": 2.45, "arousal": 5.29}, {"id": "explosions", "name": "explosions", "trials": 281, "people": 108, "mix": [0.0134, 0.0566, 0.2069, 0.1581, 0.0, 0.021, 0.0495, 0.0124, 0.0713, 0.2635, 0.1283, 0.019], "valence": 3.92, "arousal": 6.26}, {"id": "bullying", "name": "bullying", "trials": 363, "people": 141, "mix": [0.0098, 0.0055, 0.0706, 0.0725, 0.0008, 0.0004, 0.1022, 0.0269, 0.1636, 0.0548, 0.4107, 0.0821], "valence": 2.62, "arousal": 5.95}, {"id": "toilets", "name": "toilets", "trials": 309, "people": 115, "mix": [0.0059, 0.0074, 0.0214, 0.0359, 0.0, 0.0054, 0.0744, 0.0018, 0.0145, 0.0105, 0.0276, 0.7952], "valence": 2.37, "arousal": 5.17}], "dev": {"people": 165, "trials": 10517, "kl": {"globalp": 1.976453984324767, "video": 1.0388707290344772, "agent": 0.9548633517803895, "gated": 0.9546422624831876}, "paired": {"video": {"delta": 0.08791457462227173, "lo": 0.0712397141815716, "hi": 0.10904501751643107, "improved": 17, "n": 165}, "gates3": {"delta": -0.0005088579786489314, "lo": -0.0013662929881383251, "hi": 0.0001463561658864383, "improved": 95, "n": 165}, "ungated": {"delta": -0.000988771331995442, "lo": -0.0025712887920251743, "hi": 0.0003636493681077706, "improved": 90, "n": 165}, "hr": {"delta": -0.00030995751218421147, "lo": -0.0006355004018905258, "hi": 8.404891704334621e-06, "improved": 86, "n": 165}, "blink": {"delta": -0.0005085896297178503, "lo": -0.0012289743991998965, "hi": 5.770737197793533e-05, "improved": 89, "n": 165}, "sweat": {"delta": 8.548110814038337e-06, "lo": -0.0003328875980286974, "hi": 0.0003746464291103727, "improved": 80, "n": 165}}}, "test": {"people": 40, "trials": 2739, "kl": {"globalp": 1.9975928960242335, "video": 0.9765072978573974, "agent": 0.8919526075876285, "gated": 0.8917783097498886}, "paired": {"video": {"delta": 0.0969298313373824, "lo": 0.06664755059986203, "hi": 0.13875927491047074, "improved": 2, "n": 40}, "gates3": {"delta": -0.0005014111761330079, "lo": -0.0010634471543634891, "hi": 9.661811648967454e-05, "improved": 23, "n": 40}, "ungated": {"delta": -2.2869953726549484e-05, "lo": -0.0007759600388531504, "hi": 0.0006963339668021382, "improved": 21, "n": 40}, "hr": {"delta": -0.0007065876932667855, "lo": -0.0018721148704188124, "hi": -5.743700544144356e-06, "improved": 20, "n": 40}, "blink": {"delta": 0.00013490911912586163, "lo": -0.00026768075351948163, "hi": 0.000573157792648693, "improved": 22, "n": 40}, "sweat": {"delta": -0.0004965089215484583, "lo": -0.001691754369614487, "hi": 0.00023249459723646178, "improved": 22, "n": 40}}}, "ladder": [{"key": "A", "label": "Video prior", "kl": 1.033208490956335, "note": "what other viewers of the same clip reported"}, {"key": "B", "label": "+ person calibration", "kl": 1.0073598724669144, "delta": -0.029139186632151415, "ci": [-0.03975246148599025, -0.019534030354596842], "note": "the person's first 20 clips"}, {"key": "C", "label": "+ running state", "kl": 0.9631484602685958, "delta": -0.04573222607100614, "ci": [-0.05701548628429735, -0.03569510379431484], "note": "recent drift away from the prior"}, {"key": "D", "label": "+ previous clip", "kl": 0.96318546834147, "delta": 0.00012083590750943535, "ci": [-0.00010882241112633807, 0.0003480038307972163], "note": "what they just watched"}, {"key": "E", "label": "+ tiredness", "kl": 0.9630548931172886, "delta": 0.00023249176137835254, "ci": [-0.0002557381470958698, 0.0007508679676031798], "note": "position in the session"}, {"key": "F", "label": "+ expressiveness", "kl": 0.9583075024984296, "delta": -0.005248502106351778, "ci": [-0.009625929931166852, -0.001274548107276587], "note": "how many emotions they usually report"}], "agent": {"kl": 0.9503311375187711, "fixed": 0.95358516568734, "delta": -0.005133364549123299, "ci": [-0.010820068208842824, -2.3855518892937655e-05]}, "curve": [{"bin": "0", "trials": 169, "naive": {"delta": 0.005033960814172364, "ci": [0.0014488016921480034, 0.00899681109671576]}, "agent": {"delta": -0.014018026379740834, "ci": [-0.035397454264693665, 0.0048753449283424795]}}, {"bin": "1–2", "trials": 338, "naive": {"delta": 0.19695057176326705, "ci": [0.11157585995779222, 0.28412011125283]}, "agent": {"delta": -0.05096599685327876, "ci": [-0.07892909256521496, -0.02436251385354196]}}, {"bin": "3–4", "trials": 338, "naive": {"delta": 0.02619770569892147, "ci": [-0.026757415967980834, 0.07547710217458997]}, "agent": {"delta": -0.03738361873650053, "ci": [-0.06480321735343099, -0.013290547641562582]}}, {"bin": "5–9", "trials": 845, "naive": {"delta": -0.02240562327095918, "ci": [-0.04565763374565655, 0.0011413066972400796]}, "agent": {"delta": -0.04558418938230379, "ci": [-0.06635841271181103, -0.02590505128077142]}}, {"bin": "10–19", "trials": 1688, "naive": {"delta": -0.045984264125191486, "ci": [-0.06421020009417153, -0.030661621400621973]}, "agent": {"delta": -0.056618570315313865, "ci": [-0.0748189101094329, -0.040387710252153236]}}, {"bin": "20–39", "trials": 3159, "naive": {"delta": -0.06041952166692884, "ci": [-0.08027493733961143, -0.045308208613698255]}, "agent": {"delta": -0.07329519901628213, "ci": [-0.09867635939551649, -0.053141211512326834]}}, {"bin": "40+", "trials": 8517, "naive": {"delta": -0.07051368207415509, "ci": [-0.08188277380270786, -0.060752871877306394]}, "agent": {"delta": -0.08835738633293504, "ci": [-0.10092861265347779, -0.07638477657124851]}}], "hashes": {"PREREG.md": "7525cda8ce24", "split.csv": "d772c5b14ee3", "20_full_eval.py": "4cb9781e62ba", "lib.py": "c6f681d03e56", "common.py": "d18a9445a6f9"}, "opened": "2026-12-06 19:30:17", "devMeta": {"people": 168, "trials": 11676}, "globalDev": 1.9767691013469133};
+const $ = (s, r = document) => r.querySelector(s), NS = 'http://www.w3.org/2000/svg';
+const S = (tag, a = {}, p) => { const e = document.createElementNS(NS, tag); for (const k in a) e.setAttribute(k, a[k]); if (p) p.appendChild(e); return e; };
+const div = (cls, html) => { const e = document.createElement('div'); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+const minus = s => s.replace('-', '−'), fx = (x, d = 3) => minus(x.toFixed(d)), sg = (x, d = 3) => (x >= 0 ? '+' : '−') + Math.abs(x).toFixed(d);
+const cap = s => s[0].toUpperCase() + s.slice(1);
+
+/* tooltip */
+const tipEl = $('#tip');
+function tip(node, text) {
+  const show = e => { tipEl.textContent = text; tipEl.style.opacity = 1; move(e); }, move = e => { const r = node.getBoundingClientRect(), x = e.clientX || r.left + r.width / 2, y = e.clientY || r.top; tipEl.style.left = Math.min(x + 12, innerWidth - 270) + 'px'; tipEl.style.top = Math.max(8, y - 44) + 'px'; }, hide = () => tipEl.style.opacity = 0;
+  node.addEventListener('mouseenter', show); node.addEventListener('mousemove', move); node.addEventListener('mouseleave', hide); node.addEventListener('focus', show); node.addEventListener('blur', hide);
+  node.setAttribute('tabindex', '0'); node.setAttribute('aria-label', text);
+}
+function table(el, head, rows) { el.innerHTML = '<table><thead><tr>' + head.map(h => `<th>${h}</th>`).join('') + '</tr></thead><tbody>' + rows.map(r => '<tr>' + r.map(c => `<td>${c}</td>`).join('') + '</tr>').join('') + '</tbody></table>'; }
+function barPath(x0, y, w, h, r) { r = Math.min(r, w, h / 2); return `M${x0},${y} h${w - r} a${r},${r} 0 0 1 ${r},${r} v${h - 2 * r} a${r},${r} 0 0 1 ${-r},${r} h${-(w - r)} z`; }
+
+/* generic row chart: HTML labels, one thin SVG track per row, shared x scale */
+function rowChart(cid, o) {
+  const c = $('#' + cid); c.innerHTML = ''; const grid = div('rc-grid'); c.appendChild(grid); const H = o.rowH || 34;
+  const mk = r => { const l = div('rc-label', r.label || ''), t = div('rc-track'), v = div('rc-val', r.val || ''); grid.append(l, t, v); return t; };
+  const head = o.header ? mk({}) : null; const tr = o.rows.map(r => mk(r)); const ax = mk({});
+  const W = Math.max(120, (tr[0] || ax).clientWidth), x = v => (v - o.xmin) / (o.xmax - o.xmin) * W;
+  const base = (t, h) => { const s = S('svg', { width: W, height: h, viewBox: `0 0 ${W} ${h}` }, t); (o.ticks || []).forEach(k => S('line', { x1: x(k), x2: x(k), y1: 0, y2: h, class: 'grid' }, s)); (o.vlines || []).forEach(v => S('line', { x1: x(v.x), x2: x(v.x), y1: 0, y2: h, class: v.cls }, s)); return s; };
+  if (head) { const s = base(head, 24); (o.vlines || []).forEach(v => { if (v.label) { const t = S('text', { x: Math.min(x(v.x) + 6, W - 4), y: 15, class: v.cls === 'thr' ? 'thr-t' : '', 'text-anchor': x(v.x) + 6 > W - 150 ? 'end' : 'start' }, s); t.textContent = v.label; if (x(v.x) + 6 > W - 150) t.setAttribute('x', x(v.x) - 6); } }); }
+  o.rows.forEach((r, i) => { const s = base(tr[i], H); r.draw(s, x, H); });
+  const sa = S('svg', { width: W, height: 34, viewBox: `0 0 ${W} 34` }, ax); S('line', { x1: 0, x2: W, y1: 1, y2: 1, class: 'grid' }, sa);
+  (o.ticks || []).forEach(k => { const t = S('text', { x: Math.min(Math.max(x(k), 14), W - 14), y: 16, 'text-anchor': 'middle' }, sa); t.textContent = (o.tickFmt || fx)(k); });
+  const xl = S('text', { x: 0, y: 30 }, sa); xl.textContent = o.xlabel || '';
+}
+
+/* ---------- header ---------- */
+function header() {
+  const k = D.test.kl, tp = D.test.paired, g3 = tp.gates3;
+  $('#tiles').append(
+    ...[[fx(k.globalp), 'Global prior, ignores the clip', ''], [fx(k.video), 'Video prior, what others said about the clip', ''], [fx(k.agent), 'Personal agent, adds the person’s history', 'hero'], [sg(g3.delta, 4), 'Added by 3 body signals. Bar to count: −0.01', '']]
+      .map(([n, t, c]) => div('tile ' + c, `<div class="n">${n}</div><div class="t">${t}</div>`)));
+  $('#tilesrc').textContent = `Forecast error in nats, lower is better. Test: ${D.test.people} people the model never saw, ${D.test.trials.toLocaleString('en')} trials. Source: p20v2_test_results.json`;
+  const v = tp.video; $('#c1').textContent = `Against the video prior, the agent lowers the error by ${v.delta.toFixed(3)} nats per person on average (95% CI ${v.lo.toFixed(3)} to ${v.hi.toFixed(3)}), and is better for ${v.n - v.improved} of ${v.n} people.`;
+  $('#c2').textContent = `Heart rate, blink bursts and sweat, switched on only when unusual for that person, change the error by ${sg(g3.delta, 4)} nats (CI ${sg(g3.lo, 4)} to ${sg(g3.hi, 4)}). The pre-registered bar was 0.01.`;
+  $('#c3').textContent = 'NOESIS-Trace reaches AUC 0.836 on valence and 0.752 on arousal by reading other viewers’ bodies. One person’s body alone stays near 0.59.';
+  $('#gl').textContent = fx(D.globalDev, 2);
+}
+
+/* ---------- mixture bars (DOM) ---------- */
+function mixBars(el, order, vals, ghost, ticks) {
+  el.innerHTML = ''; const m = Math.max(...vals, ...(ghost || [0]), ...(ticks || [0])) * 1.12 || 1;
+  order.forEach(i => {
+    const lab = div('lab', cap(D.emos[i])), trk = div('trk'), pc = div('pc', Math.round(vals[i] * 100) + '%');
+    if (ghost) { const gh = div('ghost'); gh.style.width = ghost[i] / m * 100 + '%'; trk.appendChild(gh); }
+    const v = div('val'); v.style.width = vals[i] / m * 100 + '%'; trk.appendChild(v);
+    if (ticks) { const t = div('tick'); t.style.left = `calc(${ticks[i] / m * 100}% - 1px)`; trk.appendChild(t); }
+    el.append(lab, trk, pc);
+  });
+}
+function explorer() {
+  const sel = $('#theme1'); D.themes.forEach((t, i) => sel.add(new Option(cap(t.name), i))); sel.value = D.themes.findIndex(t => t.id === 'explosions');
+  const draw = () => {
+    const t = D.themes[sel.value], order = [...t.mix.keys()].sort((a, b) => t.mix[b] - t.mix[a]);
+    $('#themechips').innerHTML = `<span class="chip">${t.trials} trials · ${t.people} people</span><span class="chip">valence ${t.valence.toFixed(1)} / 9</span><span class="chip">arousal ${t.arousal.toFixed(1)} / 9</span>`;
+    mixBars($('#mix1'), order, t.mix, D.g); $('#src1').textContent = `Average over raters of the "${t.name}" theme, development people only. Valence and arousal are 1 to 9 self-ratings.`;
+  };
+  sel.onchange = draw; draw();
+}
+
+/* ---------- mechanism demo (simulated person) ---------- */
+const PERSONAS = [
+  { name: 'Calm-leaning reporter', seed: 11, tilt: { relaxation: 1.1, neutral: .6, excitement: -.7, fear: -.6, surprise: -.4 } },
+  { name: 'Excitable reporter', seed: 23, tilt: { excitement: 1.0, surprise: .7, joy: .5, neutral: -.7, relaxation: -.7 } },
+  { name: 'Sadness-leaning reporter', seed: 7, tilt: { sadness: 1.0, guilt: .7, joy: -.5, excitement: -.4 } },
+  { name: 'Typical reporter', seed: 5, tilt: {} }];
+function rng(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function gauss(r) { return Math.sqrt(-2 * Math.log(r() + 1e-12)) * Math.cos(2 * Math.PI * r()); }
+const norm = a => { const s = a.reduce((x, y) => x + y, 0); return a.map(x => x / s); };
+function simulate(theme, persona, n) {
+  const g = D.g.map(x => Math.max(x, 1e-3)), V = norm(theme.mix.map(x => Math.max(x, 2e-3))), r = rng(persona.seed), eps = g.map(() => gauss(r));
+  const h = norm(g.map((x, i) => x * Math.exp(persona.tilt[D.emos[i]] || 0))), truth = norm(V.map((v, i) => v * h[i] / g[i]));
+  const est = n < 1 ? g : norm(h.map((x, i) => x * Math.exp(1.3 * eps[i] / Math.sqrt(n))));
+  const naive = n < 1 ? V : norm(V.map((v, i) => v * est[i] / g[i]));
+  const Pc = norm(est.map((x, i) => (n * x + 3 * g[i]) / (n + 3))), w = Math.min(1, n / 20), agent = norm(V.map((v, i) => v * Math.pow(Pc[i] / g[i], w)));
+  const tv = f => 50 * f.reduce((s, x, i) => s + Math.abs(x - V[i]), 0), tvt = f => 50 * f.reduce((s, x, i) => s + Math.abs(x - truth[i]), 0);
+  return { V, truth, naive, agent, w, tv, tvt };
+}
+function demo() {
+  const t2 = $('#theme2'), pe = $('#persona'), nh = $('#nhist'); D.themes.forEach((t, i) => t2.add(new Option(cap(t.name), i))); t2.value = D.themes.findIndex(t => t.id === 'spa'); PERSONAS.forEach((p, i) => pe.add(new Option(p.name, i))); pe.value = 1;
+  const draw = () => {
+    const n = +nh.value; $('#nout').textContent = n; const s = simulate(D.themes[t2.value], PERSONAS[pe.value], n), order = [...s.V.keys()].sort((a, b) => s.V[b] - s.V[a]);
+    mixBars($('#mixN'), order, s.naive, s.V, s.truth); mixBars($('#mixA'), order, s.agent, s.V, s.truth);
+    const line = (f, extra) => `Moves the forecast <b>${s.tv(f).toFixed(0)}</b> points away from the video prior and <b>${s.tvt(f).toFixed(0)}</b> points from the simulated habit.${extra}`;
+    $('#shN').innerHTML = line(s.naive, ''); $('#shA').innerHTML = line(s.agent, ` Trust in history: ${(s.w * 100).toFixed(0)}%.`);
+  };
+  [t2, pe, nh].forEach(e => e.oninput = draw); draw();
+}
+
+/* ---------- ladder ---------- */
+function ladder() {
+  const L = D.ladder, rows = [];
+  const kind = r => r.delta == null ? 'base' : (r.ci[1] < 0 && r.delta <= -0.01 ? 'help' : (r.ci[1] < 0 ? 'tiny' : 'none'));
+  const items = L.map(r => ({ ...r, kind: kind(r) })); const prevKl = items[items.length - 1].kl;
+  items.push({ key: 'G', label: 'Agent: + long-term trait and context-gated trust', note: `gating alone: ${sg(D.agent.delta)} vs fixed weights (CI ${sg(D.agent.ci[0])} to ${sg(D.agent.ci[1])})`, kl: D.agent.kl, delta: D.agent.kl - prevKl, ci: null, kind: 'tiny' });
+  const xmin = 0.94, xmax = 1.05;
+  items.forEach(r => rows.push({
+    label: `${r.label}<small>${r.note}</small>`, val: `${fx(r.kl)}<small>${r.delta == null ? 'start' : (r.kind === 'none' ? 'no gain' : sg(r.delta))}</small>`,
+    draw: (s, x, H) => { const c = S('circle', { cx: x(r.kl), cy: H / 2, r: 7, class: 'mark ' + (r.kind === 'help' || r.kind === 'base' ? 'fillA' : r.kind === 'tiny' ? 'hollow' : 'fillG') }, s); tip(c, `${r.label}: KL ${r.kl.toFixed(4)}` + (r.delta == null ? '' : `. Change vs the row above ${sg(r.delta, 4)}` + (r.ci ? ` (95% CI ${sg(r.ci[0], 4)} to ${sg(r.ci[1], 4)})` : ', no CI for this combined step'))); }
+  }));
+  rowChart('ladderChart', { rows, xmin, xmax, ticks: [0.95, 1.0, 1.05], tickFmt: v => v.toFixed(2), xlabel: 'KL in nats, zoomed axis (lower is better)', rowH: 44 });
+  $('#srcL').textContent = `Development people, ${D.devMeta.people} people and ${D.devMeta.trials.toLocaleString('en')} trials, 5-fold participant-grouped CV. Changes are paired by participant. Source: p12_results_lam0.9_ncal20.json, p12c_results.json`;
+  table($('#tblL'), ['Component', 'KL', 'Change vs row above', '95% CI'], items.map(r => [r.label, r.kl.toFixed(4), r.delta == null ? '' : sg(r.delta, 4), r.ci ? `${sg(r.ci[0], 4)} to ${sg(r.ci[1], 4)}` : (r.delta == null ? '' : 'not computed (combined step)')]));
+}
+
+/* ---------- cold-start curve ---------- */
+function curve() {
+  const c = $('#curveChart'); c.innerHTML = ''; const W = Math.max(300, c.clientWidth), H = 300, m = { l: 48, r: 16, t: 14, b: 52 }, pw = W - m.l - m.r, ph = H - m.t - m.b, C = D.curve;
+  const ymin = -0.14, ymax = 0.30, y = v => m.t + (ymax - v) / (ymax - ymin) * ph, x = i => m.l + (i + 0.5) / C.length * pw;
+  const s = S('svg', { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Change in forecast error versus the video prior by number of earlier clips, for always trusting history and for the agent' }, c);
+  [-0.1, 0, 0.1, 0.2, 0.3].forEach(v => { S('line', { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), class: v === 0 ? 'zero' : 'grid' }, s); const t = S('text', { x: m.l - 8, y: y(v) + 4, 'text-anchor': 'end' }, s); t.textContent = v === 0 ? '0' : sg(v, 1); });
+  const t1 = S('text', { x: m.l + 6, y: y(0.3) + 13 }, s); t1.textContent = 'worse than the video prior'; const t2 = S('text', { x: m.l + 6, y: y(-0.14) - 6 }, s); t2.textContent = 'better than the video prior';
+  C.forEach((r, i) => { const t = S('text', { x: x(i), y: H - m.b + 18, 'text-anchor': 'middle' }, s); t.textContent = r.bin; });
+  const xl = S('text', { x: m.l + pw / 2, y: H - 8, 'text-anchor': 'middle' }, s); xl.textContent = 'earlier clips by this person';
+  const yl = S('text', { x: 0, y: 0, transform: `translate(12 ${m.t + ph / 2}) rotate(-90)`, 'text-anchor': 'middle' }, s); yl.textContent = 'change in KL (nats)';
+  const series = [['naive', 'fillG', 'strokeG', -5, true, 'Always trust history'], ['agent', 'fillA', 'strokeA', 5, false, 'Agent']];
+  series.forEach(([k, fill, stroke, off, dash, name]) => {
+    const pts = C.map((r, i) => [x(i) + off, y(r[k].delta)]);
+    S('polyline', { points: pts.map(p => p.join(',')).join(' '), fill: 'none', class: stroke, 'stroke-width': 2.4, 'stroke-dasharray': dash ? '6 4' : '0' }, s);
+    C.forEach((r, i) => { const d = r[k]; S('line', { x1: x(i) + off, x2: x(i) + off, y1: y(d.ci[0]), y2: y(d.ci[1]), class: stroke, 'stroke-width': 1.6, opacity: .7 }, s);
+      const p = dash ? S('rect', { x: x(i) + off - 4.5, y: y(d.delta) - 4.5, width: 9, height: 9, class: 'mark ' + fill }, s) : S('circle', { cx: x(i) + off, cy: y(d.delta), r: 5, class: 'mark ' + fill }, s);
+      tip(p, `${name}, ${r.bin} earlier clips (${r.trials} trials): ${sg(d.delta)} nats vs video prior (95% CI ${sg(d.ci[0])} to ${sg(d.ci[1])})`); });
+  });
+  const pk = C[1].naive.delta; const lab = S('text', { x: x(1) - 5 + 12, y: y(pk) + 4, style: 'fill:var(--ink)', 'font-weight': 600 }, s); lab.textContent = sg(pk);
+  $('#srcC').textContent = 'Development people, 5-fold CV, change in KL against the video prior with 95% bootstrap CI over trials. Source: p16_results.json';
+  table($('#tblC'), ['Earlier clips', 'Trials', 'Always trust history', 'Agent'], C.map(r => [r.bin, r.trials, `${sg(r.naive.delta)} [${sg(r.naive.ci[0])}, ${sg(r.naive.ci[1])}]`, `${sg(r.agent.delta)} [${sg(r.agent.ci[0])}, ${sg(r.agent.ci[1])}]`]));
+}
+
+/* ---------- locked test ---------- */
+function testCharts() {
+  const k = D.test.kl, items = [['Global prior', k.globalp, 'fillG'], ['Video prior', k.video, 'fillG'], ['Personal agent', k.agent, 'fillA'], ['Agent + 3 body signals', k.gated, 'fillA']];
+  rowChart('testBars', { rows: items.map(([n, v, cls]) => ({ label: n, val: fx(v), draw: (s, x, H) => { const p = S('path', { d: barPath(x(0), H / 2 - 9, x(v) - x(0), 18, 4), class: 'mark ' + cls }, s); tip(p, `${n}: KL ${v.toFixed(4)} nats`); } })), xmin: 0, xmax: 2.2, ticks: [0, 0.5, 1, 1.5, 2], tickFmt: v => v.toFixed(1), xlabel: 'KL in nats (lower is better)', rowH: 36 });
+  $('#srcT').textContent = `${D.test.people} test people, ${D.test.trials.toLocaleString('en')} trials, mean over trials. Source: p20v2_test_results.json`;
+  const names = [['gates3', '3 signals together', 'the pre-registered test'], ['hr', 'Heart rate', 'above own 85th percentile'], ['blink', 'Blink bursts', '3 or more blinks in 3 s'], ['sweat', 'Sweat', 'above own 90th percentile'], ['ungated', 'Same signals, no gate', 'always on']];
+  rowChart('gatesChart', {
+    header: true, rows: names.map(([key, n, sub]) => ({ label: `${n}<small>${sub}</small>`, val: sg(D.test.paired[key].delta, 4), draw: (s, x, H) => {
+      [['dev', -7, 'hollow'], ['test', 7, 'fillA']].forEach(([w, off, cls]) => { const p = D[w].paired[key]; S('line', { x1: x(p.lo), x2: x(p.hi), y1: H / 2 + off, y2: H / 2 + off, class: 'strokeA', 'stroke-width': 2, opacity: w === 'dev' ? .55 : 1 }, s);
+        const c = S('circle', { cx: x(p.delta), cy: H / 2 + off, r: 4.5, class: 'mark ' + cls }, s); tip(c, `${n}, ${w === 'dev' ? 'development' : 'test'}: ${sg(p.delta, 4)} nats (95% CI ${sg(p.lo, 4)} to ${sg(p.hi, 4)})`); }); } })),
+    xmin: -0.012, xmax: 0.003, ticks: [-0.01, -0.005, 0], tickFmt: v => v === 0 ? '0' : fx(v, 3), vlines: [{ x: 0, cls: 'zero' }, { x: -0.01, cls: 'thr', label: 'bar: −0.01' }], xlabel: 'change in KL (negative is better)', rowH: 46 });
+  $('#srcG').textContent = `Change paired by person, 95% bootstrap CI. Development: ${D.dev.people} people. Test: ${D.test.people} people. Source: p20v2_dev_results.json, p20v2_test_results.json`;
+  const P = D.test.paired, Dv = D.dev.paired, cell = (p, d) => `${sg(p.delta, 4)} [${sg(p.lo, 4)}, ${sg(p.hi, 4)}]`;
+  const row = (n, key) => [n, cell(Dv[key]), cell(P[key]), `${P[key].improved}/${P[key].n}`];
+  table($('#tblT'), ['Change in KL vs the personal agent', `Development (${D.dev.people})`, `Test (${D.test.people})`, 'Test people it helps'], [['Video prior only (positive = the agent is better)', cell(Dv.video), cell(P.video), `${P.video.n - P.video.improved}/${P.video.n} (agent over prior)`], row('3 signals together', 'gates3'), row('Heart rate', 'hr'), row('Blink bursts', 'blink'), row('Sweat', 'sweat'), row('Same signals, no gate', 'ungated')]);
+}
+
+/* ---------- person vs crowd ---------- */
+function crowd() {
+  const rows = (v) => [['Own body only', v[0], 'fillG', '132 traces'], ['Crowd bodies', v[1], 'fillS', 'no face EMG, 156 traces'], ['Crowd bodies + face EMG', v[2], 'fillA', 'final, 396 traces'], ['Crowd ratings', v[3], 'bench', 'needs ratings']];
+  const build = (cid, v) => rowChart(cid, { rows: rows(v).map(([n, a, cls, sub]) => ({ label: `${n}<small>${sub}</small>`, val: a.toFixed(3), draw: (s, x, H) => { const w = x(a) - x(0.5), p = cls === 'bench' ? S('path', { d: barPath(x(0.5), H / 2 - 9, w, 18, 4), fill: 'none', 'stroke-width': 2, 'stroke-dasharray': '5 3', class: 'strokeA mark' }, s) : S('path', { d: barPath(x(0.5), H / 2 - 9, w, 18, 4), class: 'mark ' + cls }, s); tip(p, `${n}: AUC ${a.toFixed(3)}`); } })), xmin: 0.5, xmax: 1.0, ticks: [0.5, 0.6, 0.7, 0.8, 0.9, 1.0], tickFmt: v => v.toFixed(1), xlabel: 'AUC per person (0.5 = chance)', rowH: 40 });
+  build('crV', [0.589, 0.722, 0.836, 0.961]); build('crA', [0.583, 0.746, 0.752, 0.773]);
+}
+
+/* ---------- timeline ---------- */
+const TL = [
+  ['Nov 4', 'Noureddine', 'First NOESIS pipelines: valence model, zero-shot arousal theory, sensor-failure experiment, shared team key.', 0],
+  ['Nov 9', 'Noureddine', 'Pre-registered confirmation on 281 unseen people: arousal AUC 0.532, valence 0.558, both above chance.', 0],
+  ['Nov 20–21', 'Youssef', 'Pilot exploration, then the mixture target, a salted-hash split with 63 locked test people, and the pre-registration. The organisers report that eye data is misaligned and withdraw it.', 1],
+  ['Nov 21', 'Youssef', 'Gates job on the HABS GPU: heart rate, sweat and blink bursts for 354 people and 30,252 trials in 2.3 minutes.', 1],
+  ['Nov 23', 'Noureddine', 'Turn to the crowd: other viewers’ bodies on unseen themes lift AUC from 0.560 to 0.706 and 0.682.', 0],
+  ['Nov 24–26', 'Noureddine', 'Two leaks found and fixed: one through other viewers’ ratings (0.826 claimed, 0.763 real) and one second-order (0.594 claimed, 0.449 real).', 0],
+  ['Nov 27', 'Noureddine', 'Repository cut to NOESIS-Trace (13,662 lines removed). The gates signals add +0.012 on valence and +0.033 on arousal.', 0],
+  ['Nov 30', 'Noureddine', 'Face muscle activity (EMG) from CURATED data at 70–240 Hz lifts valence from 0.722 to 0.836.', 0],
+  ['Dec 5', 'Bilal', 'NeuroQuest: a simulation of which clips to record so the model learns fastest, with the decision rule written first. No results are committed.', 0],
+  ['Dec 6', 'Youssef', 'Locked test opened once: personal agent 0.892 against 0.977 for the video prior. The body signals add nothing.', 1]];
+function timeline() { $('#timeline').innerHTML = TL.map(([d, w, t, us]) => `<li class="${us ? 'us' : ''}"><span class="d">${d}</span><span class="w">${w}</span><p style="margin:4px 0 0">${t}</p></li>`).join(''); }
+
+function hashes() { $('#opened').textContent = D.opened; table($('#tblH'), ['File', 'SHA-256 (first 12)'], Object.entries(D.hashes).map(([f, h]) => [f, h])); }
+
+function all() { header(); explorer(); demo(); timeline(); hashes(); redraw(); }
+function redraw() { ladder(); curve(); testCharts(); crowd(); }
+let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(redraw, 150); });
+all();
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(redraw);
+</script>
+</body>
+</html>
